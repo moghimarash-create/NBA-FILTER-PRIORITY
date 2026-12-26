@@ -1,0 +1,759 @@
+"""
+Comprehensive Automated Verification Suite for NBA-FILTER-PRIORITY (Phase 1 · Zero Kalshi).
+
+Covers:
+1. Exact EnglishGem 26-letter mapping + case-insensitivity + non-letters=0 + DEG1/DEG2/DEG3 mod 360.
+2. Locked 30-team NBA reference table, host stadium coordinates, IANA timezones (LAC Intuit Dome,
+   LAL Crypto.com Arena, PHX America/Phoenix, IND America/Indiana/Indianapolis, TOR America/Toronto),
+   and neutral-site venue overrides.
+3. 94-column Swiss Ephemeris (`pyswisseph`) builder: host-arena ASC/MC, local planetary hours,
+   4-digit leading-zero `GEO-FIG` (e.g. "0100"), pure astronomical/outcome parity across modes, and
+   `FULL_NAME` vs `TRICODE` divergence across Gematria-driven columns (`DEG1..3`, aspects, `GEO-FIG`, `BCD`).
+4. Multi-game unique `game_id` (multiple games on the same night never overwrite) and strict
+   zero same-night leakage (`Game_Date_ET < Target_Game_Date_ET`, `N == up_count + down_count`)
+   across Manual Workbench, Single-Game Priority Funnel, Formula Consensus, Weekly Scorecard,
+   and 94-Column Beam-Search Optimizer.
+5. Official NBA Results Updater (`gameStatus == 3` Final + OT only; `gameStatus in (1, 2)` untouched
+   `PENDING`) with surgical 7-cell mutation (`s03` + `s89..s94`) and bit-for-bit zero change on all
+   87 non-price columns.
+6. Clean empty boot (`DEFAULT_GOOGLE_SHEET_URL == ""`, `auto_sync_sheets == False`), direct 94-col
+   `.xlsx` export & upload roundtrip, independent `FULL_NAME` vs `TRICODE` discovery slots,
+   Tab 2 `/api/nba/nightly-board` (`3/3` combo baskets), Tab 5 `/api/nba/analytics-report` &
+   `/api/reports/export.xlsx`, `APP_PASSWORD` HMAC cookie gate, and zero Kalshi endpoints.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import re
+from pathlib import Path
+from typing import Dict, List
+
+import openpyxl
+import pyarrow.parquet as pq
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.asset_config import (
+    ASSET_CODE,
+    ASSET_NAME_EN,
+    ASSET_NAME_FA,
+    DEFAULT_GOOGLE_SHEET_URL,
+    FULLNAME_PROFILE_ID,
+    KALSHI_ENABLED,
+    MAX_VALID_PRICE_USD,
+    MIN_VALID_PRICE_USD,
+    PRICE_DECIMALS,
+    TRICODE_PROFILE_ID,
+)
+from backend.engine import DuckDBEngine
+from backend.ingestion import rows_to_parquet
+from backend.main import create_app
+from backend.nba_arenas_config import (
+    list_all_30_teams_audit,
+    resolve_game_venue,
+    resolve_nba_team,
+)
+from backend.nba_astro_builder import (
+    NBAScheduledGameInput,
+    build_94col_dataset_for_games,
+)
+from backend.nba_gematria import (
+    ENGLISH_GEM_TABLE,
+    compute_game_degrees,
+    english_gem,
+    normalize_zodiac_deg,
+)
+from backend.nba_results_updater import NBAResultsUpdater
+from backend.schema import COLUMNS_94
+from backend.smart_narrowing import DEFAULT_FULLNAME_PRIORITY_CHAINS, SmartNarrowingEngine
+from backend.storage import StorageManager
+
+
+# ---------------------------------------------------------------------------
+# 1. EnglishGem Formula & DEG1 / DEG2 / DEG3 Verification
+# ---------------------------------------------------------------------------
+def test_english_gem_exact_26_letter_table_and_non_alpha_zero() -> None:
+    expected = {
+        "A": 1,
+        "B": 2,
+        "G": 3,
+        "D": 4,
+        "E": 5,
+        "U": 6,
+        "V": 6,
+        "W": 6,
+        "Z": 7,
+        "H": 8,
+        "I": 10,
+        "J": 10,
+        "Y": 10,
+        "C": 20,
+        "K": 20,
+        "L": 30,
+        "M": 40,
+        "N": 50,
+        "S": 60,
+        "O": 70,
+        "X": 70,
+        "F": 80,
+        "P": 80,
+        "Q": 100,
+        "R": 200,
+        "T": 400,
+    }
+    assert set(expected.keys()) == set("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    assert ENGLISH_GEM_TABLE == expected
+
+    for ch, val in expected.items():
+        assert english_gem(ch) == val
+        assert english_gem(ch.lower()) == val
+
+    # Spaces, digits, punctuation, hyphens, periods must contribute 0
+    assert english_gem(" 0123456789!@#$%^&*()-_=+.,/;:'\"[]{} ") == 0
+    assert english_gem(None) == 0
+    assert english_gem("") == 0
+
+    # Philadelphia 76ers -> digits '76' = 0, case-insensitive
+    assert english_gem("Philadelphia 76ers") == english_gem("PHILADELPHIA ERS")
+    assert english_gem("76ers") == 5 + 200 + 60  # E(5) + R(200) + S(60) = 265
+
+
+def test_compute_game_degrees_fullname_vs_tricode() -> None:
+    # TRICODE: Home=LAL (30+1+30=61), Away=BOS (2+70+60=132), Combined=193
+    tri = compute_game_degrees("LAL", "BOS", mode="TRICODE")
+    assert tri.home_gem == 61
+    assert tri.away_gem == 132
+    assert tri.combined_gem == 193
+    assert (tri.deg1, tri.deg2, tri.deg3) == (61, 132, 193)
+
+    # FULL_NAME: Home="Los Angeles Lakers" (630 % 360 = 270), Away="Boston Celtics" (1197 % 360 = 117)
+    # Combined = 1827 % 360 = 27
+    fn = compute_game_degrees("Los Angeles Lakers", "Boston Celtics", mode="FULL_NAME")
+    assert fn.home_gem == 630
+    assert fn.away_gem == 1197
+    assert fn.combined_gem == 1827
+    assert (fn.deg1, fn.deg2, fn.deg3) == (270, 117, 27)
+    assert normalize_zodiac_deg(360) == 0
+
+
+# ---------------------------------------------------------------------------
+# 2. Locked 30-Team Reference, Arenas, Coordinates, Timezones & Neutral Override
+# ---------------------------------------------------------------------------
+def test_locked_30_teams_arenas_and_neutral_override() -> None:
+    expected_tricodes = {
+        "ATL", "BOS", "BKN", "CHA", "CHI", "CLE", "DAL", "DEN", "DET", "GSW",
+        "HOU", "IND", "LAC", "LAL", "MEM", "MIA", "MIL", "MIN", "NOP", "NYK",
+        "OKC", "ORL", "PHI", "PHX", "POR", "SAC", "SAS", "TOR", "UTA", "WAS",
+    }
+    teams = list_all_30_teams_audit()
+    assert len(teams) == 30
+    assert {t["tricode"] for t in teams} == expected_tricodes
+
+    lac = resolve_nba_team("LAC")
+    assert lac.full_name == "LA Clippers"
+    assert "Intuit Dome" in lac.arena_name
+    assert pytest.approx(lac.lat, abs=1e-4) == 33.9451
+    assert pytest.approx(lac.lon, abs=1e-4) == -118.3431
+    assert lac.tz == "America/Los_Angeles"
+
+    lal = resolve_nba_team("LAL")
+    assert lal.full_name == "Los Angeles Lakers"
+    assert "Crypto.com Arena" in lal.arena_name
+    assert pytest.approx(lal.lat, abs=1e-4) == 34.0430
+    assert pytest.approx(lal.lon, abs=1e-4) == -118.2673
+    assert lal.tz == "America/Los_Angeles"
+
+    assert resolve_nba_team("PHX").tz == "America/Phoenix"
+    assert resolve_nba_team("IND").tz == "America/Indiana/Indianapolis"
+    assert resolve_nba_team("TOR").tz == "America/Toronto"
+
+    # Neutral-site venue override test (e.g. NBA Paris Game at Accor Arena)
+    neutral_v = resolve_game_venue(
+        "SAS",
+        is_neutral=True,
+        override={
+            "arena_name": "Accor Arena",
+            "arena_city": "Paris",
+            "lat": 48.8386,
+            "lon": 2.3785,
+            "tz": "Europe/Paris",
+        },
+    )
+    assert neutral_v.is_neutral is True
+    assert neutral_v.tz == "Europe/Paris"
+    assert pytest.approx(neutral_v.lat, abs=1e-3) == 48.8386
+
+
+# ---------------------------------------------------------------------------
+# 3. 94-Column Astrological Builder & Leading-Zero 4-Digit `GEO-FIG`
+# ---------------------------------------------------------------------------
+def _make_sample_nba_games() -> List[NBAScheduledGameInput]:
+    games: List[NBAScheduledGameInput] = []
+    historical_specs = [
+        ("0022600101", "BOS", "NYK", dt.date(2026, 11, 5), 0, 118, 104),   # UP
+        ("0022600102", "LAL", "PHX", dt.date(2026, 11, 8), 3, 121, 114),   # UP
+        ("0022600103", "LAC", "GSW", dt.date(2026, 11, 12), 3, 105, 112),  # DOWN
+        ("0022600104", "MIA", "CHI", dt.date(2026, 11, 15), 0, 116, 109),  # UP
+        ("0022600105", "DEN", "DAL", dt.date(2026, 11, 19), 2, 126, 118),  # UP
+        ("0022600106", "IND", "TOR", dt.date(2026, 11, 22), 0, 109, 117),  # DOWN
+        ("0022600107", "PHX", "UTA", dt.date(2026, 11, 25), 2, 115, 107),  # UP
+        ("0022600108", "TOR", "CLE", dt.date(2026, 12, 3), 0, 101, 113),   # DOWN
+        ("0022600109", "GSW", "SAC", dt.date(2026, 12, 10), 3, 128, 124),  # UP
+        ("0022600110", "MIL", "PHI", dt.date(2026, 12, 18), 1, 108, 114),  # DOWN
+        ("0022600111", "ATL", "ORL", dt.date(2026, 12, 18), 2, 99, 106),   # DOWN (same night 12-18)
+    ]
+    for gid, home, away, gdate, hour_offset, h_sc, a_sc in historical_specs:
+        tip_utc = dt.datetime(
+            gdate.year, gdate.month, gdate.day, 23, 30, tzinfo=dt.timezone.utc
+        ) + dt.timedelta(hours=hour_offset)
+        games.append(
+            NBAScheduledGameInput(
+                game_id=gid,
+                home_tricode=home,
+                away_tricode=away,
+                start_time_utc=tip_utc,
+                game_date_et=gdate,
+                game_status=3,
+                game_status_text="Final",
+                home_score=h_sc,
+                away_score=a_sc,
+            )
+        )
+
+    # Same-night slate on 2026-12-25 (2 Final + 1 Scheduled PENDING)
+    games.extend(
+        [
+            NBAScheduledGameInput(
+                game_id="0022600401",
+                home_tricode="BOS",
+                away_tricode="NYK",
+                start_time_utc=dt.datetime(2026, 12, 25, 17, 0, tzinfo=dt.timezone.utc),
+                game_date_et=dt.date(2026, 12, 25),
+                game_status=3,
+                game_status_text="Final",
+                home_score=118,
+                away_score=110,
+            ),
+            NBAScheduledGameInput(
+                game_id="0022600402",
+                home_tricode="LAL",
+                away_tricode="GSW",
+                start_time_utc=dt.datetime(2026, 12, 26, 1, 0, tzinfo=dt.timezone.utc),
+                game_date_et=dt.date(2026, 12, 25),
+                game_status=3,
+                game_status_text="Final",
+                home_score=115,
+                away_score=122,
+            ),
+            NBAScheduledGameInput(
+                game_id="0022600403",
+                home_tricode="LAC",
+                away_tricode="PHX",
+                start_time_utc=dt.datetime(2026, 12, 26, 3, 30, tzinfo=dt.timezone.utc),
+                game_date_et=dt.date(2026, 12, 25),
+                game_status=1,
+                game_status_text="10:30 pm ET",
+                home_score=None,
+                away_score=None,
+            ),
+        ]
+    )
+    return games
+
+
+def test_94col_astro_builder_geo_fig_leading_zero_and_mode_divergence() -> None:
+    games = _make_sample_nba_games()
+    rows_fn, meta_fn = build_94col_dataset_for_games(games, mode="FULL_NAME")
+    rows_tr, meta_tr = build_94col_dataset_for_games(games, mode="TRICODE")
+
+    assert len(rows_fn) == len(games) + 1
+    assert len(rows_tr) == len(games) + 1
+    assert len(rows_fn[0]) == 94
+    assert [c.name for c in COLUMNS_94] == rows_fn[0]
+
+    geo_re = re.compile(r"^[01]{4}$")
+    saw_leading_zero_geo = False
+    saw_gematria_divergence = False
+
+    # Pure calendar/ephemeris/outcome columns that MUST be 100% identical regardless of Gematria mode:
+    # 0..2 (DAY, DATE, DAILY PRIC), 19..27 (Row..Moon_Phase_Class), 88..93 (CK..CP: 6 outcome cols)
+    pure_astronomy_and_outcome_indices = (
+        list(range(0, 3)) + list(range(19, 28)) + list(range(88, 94))
+    )
+    # Gematria-dependent columns (aspects to DEG1/DEG2/DEG3, ELE-P/PRIM/FINAL, GEO-FIG, BCD channels, Fast/Outer resonance):
+    gematria_cascade_indices = [4, 5, 10, 14, 18, 43, 44, 45, 46, 47, 54, 55, 56, 69, 70]
+
+    for idx in range(1, len(rows_fn)):
+        r_fn = rows_fn[idx]
+        r_tr = rows_tr[idx]
+        m_fn = meta_fn[idx - 1]
+        m_tr = meta_tr[idx - 1]
+        assert len(r_fn) == 94 and len(r_tr) == 94
+
+        # Host stadium ASC and MC degrees depend strictly on (lat, lon, tz, tip_utc), identical across modes
+        assert m_fn["asc_deg"] == m_tr["asc_deg"]
+        assert m_fn["mc_deg"] == m_tr["mc_deg"]
+
+        # S: GEO-FIG (index 18) must be a 4-char binary string preserving leading zeros (e.g. "0100")
+        for geo_val in (r_fn[18], r_tr[18]):
+            assert isinstance(geo_val, str) and geo_re.match(geo_val), f"Invalid GEO-FIG: {geo_val!r}"
+            if geo_val.startswith("0"):
+                saw_leading_zero_geo = True
+
+        for col_i in pure_astronomy_and_outcome_indices:
+            assert r_fn[col_i] == r_tr[col_i], (
+                f"Pure astronomy/outcome col {col_i+1} ({COLUMNS_94[col_i].name}) differed"
+            )
+        if any(r_fn[col_i] != r_tr[col_i] for col_i in gematria_cascade_indices):
+            saw_gematria_divergence = True
+
+        assert (m_fn["deg1"], m_fn["deg2"], m_fn["deg3"]) != (
+            m_tr["deg1"],
+            m_tr["deg2"],
+            m_tr["deg3"],
+        )
+
+    assert saw_leading_zero_geo, "Expected 4-digit GEO-FIG with leading zero preserved"
+    assert saw_gematria_divergence, "Expected FULL_NAME and TRICODE to diverge in Gematria-driven columns"
+
+
+# ---------------------------------------------------------------------------
+# 4. Multi-Game Unique `game_id` & Strict Zero Same-Night Leakage
+# ---------------------------------------------------------------------------
+def test_multi_game_unique_key_and_zero_same_night_leakage(tmp_path: Path) -> None:
+    games = _make_sample_nba_games()
+    rows_fn, meta_fn = build_94col_dataset_for_games(games, mode="FULL_NAME")
+    rows_tr, meta_tr = build_94col_dataset_for_games(games, mode="TRICODE")
+
+    pq_fn = tmp_path / "nba_fullname.parquet"
+    pq_tr = tmp_path / "nba_tricode.parquet"
+    rows_to_parquet(rows_fn, pq_fn, game_meta_list=meta_fn)
+    rows_to_parquet(rows_tr, pq_tr, game_meta_list=meta_tr)
+
+    eng = DuckDBEngine()
+    smart = SmartNarrowingEngine()
+
+    audit = eng.get_dataset_audit(FULLNAME_PROFILE_ID, pq_fn)
+    assert audit["total_rows"] == 14
+    assert audit["settled_rows"] == 13  # 11 historical + 2 Final on 2026-12-25
+    assert audit["pending_rows"] == 1   # 1 PENDING on 2026-12-25
+    assert len(audit["games_by_date"]["2026-12-25"]) == 3
+    assert len(audit["games_by_date"]["2026-12-18"]) == 2
+
+    base1_steps = DEFAULT_FULLNAME_PRIORITY_CHAINS[0]["steps"]
+
+    # Query target game 3 on 2026-12-25 (`0022600403` PHX @ LAC):
+    # Even though 2026-12-25 has two earlier Final games (`0022600401` and `0022600402`),
+    # zero-leakage guard `Game_Date_ET < '2026-12-25'` MUST exclude BOTH same-night Final games!
+    auto_res = smart.run_auto_for_target(
+        profile_id=FULLNAME_PROFILE_ID,
+        parquet_path=pq_fn,
+        conn=None,
+        tbl="",
+        target_date="2026-12-25",
+        chain_steps=base1_steps,
+        min_samples=3,
+        include_today=False,
+        timeframe="FULL_NAME",
+        target_game_id="0022600403",
+    )
+    assert auto_res["target_game_id"] == "0022600403"
+    assert auto_res["target_row"]["matchup"] == "PHX @ LAC"
+    assert auto_res["final_count"] == auto_res["up_count"] + auto_res["down_count"]
+    for twin in auto_res["final_rows"]:
+        assert twin["date"] < "2026-12-25", f"Same-night leakage detected: {twin}"
+        assert twin["actual_dir"] in ("UP", "DOWN")
+
+    # Manual Workbench with walk_forward=True (`include_today=False`) must also strictly enforce `< '2026-12-25'`
+    t_row_402 = eng.get_target_row_dict(
+        profile_id=FULLNAME_PROFILE_ID,
+        parquet_path=pq_fn,
+        target_date="2026-12-25",
+        target_game_id="0022600402",
+    )
+    assert t_row_402 is not None and t_row_402["game_id"] == "0022600402"
+    wb = eng.query_workbench(
+        profile_id=FULLNAME_PROFILE_ID,
+        parquet_path=pq_fn,
+        filters=[],
+        target_date="2026-12-25",
+        walk_forward=True,
+        daily_only=True,
+        include_pending_in_grid=False,
+        target_game_id="0022600402",
+    )
+    assert wb["baseline"]["settled_count"] == 11  # strictly the 11 settled games prior to 2026-12-25
+    assert (
+        wb["baseline"]["settled_count"]
+        == wb["baseline"]["up_count"] + wb["baseline"]["down_count"]
+    )
+    assert all(r["norm_date"] < "2026-12-25" for r in wb["grid"]["rows"])
+
+    # Same-night settled pair on 2026-12-18 (`0022600110` & `0022600111`):
+    # `0022600110` MUST NOT leak into `0022600111`!
+    auto_1218_b = smart.run_auto_for_target(
+        profile_id=FULLNAME_PROFILE_ID,
+        parquet_path=pq_fn,
+        conn=None,
+        tbl="",
+        target_date="2026-12-18",
+        chain_steps=base1_steps,
+        min_samples=3,
+        include_today=False,
+        timeframe="FULL_NAME",
+        target_game_id="0022600111",
+    )
+    assert all(r["date"] < "2026-12-18" for r in auto_1218_b["final_rows"])
+
+    opt = smart.optimize_priority_columns(
+        profile_id=FULLNAME_PROFILE_ID,
+        parquet_path=pq_fn,
+        conn=None,
+        tbl="",
+        min_samples=3,
+        max_steps=4,
+        timeframe="FULL_NAME",
+    )
+    assert opt["evaluated_candidates"] > 0
+    assert len(opt["chains"]) > 0
+
+
+# ---------------------------------------------------------------------------
+# 5. Official NBA Results Updater Surgical 7-Cell Mutation (`gameStatus == 3`)
+# ---------------------------------------------------------------------------
+def test_nba_results_updater_surgical_7_cells_only(tmp_path: Path) -> None:
+    storage = StorageManager(data_dir=tmp_path)
+    eng = DuckDBEngine()
+    smart = SmartNarrowingEngine()
+
+    pending_games = [
+        NBAScheduledGameInput(
+            game_id="0022600501",
+            home_tricode="LAL",
+            away_tricode="BOS",
+            start_time_utc=dt.datetime(2026, 12, 27, 1, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 12, 26),
+            game_status=1,
+            game_status_text="8:00 pm ET",
+        ),
+        NBAScheduledGameInput(
+            game_id="0022600502",
+            home_tricode="PHX",
+            away_tricode="DEN",
+            start_time_utc=dt.datetime(2026, 12, 27, 2, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 12, 26),
+            game_status=1,
+            game_status_text="9:00 pm ET",
+        ),
+        NBAScheduledGameInput(
+            game_id="0022600503",
+            home_tricode="NYK",
+            away_tricode="MIA",
+            start_time_utc=dt.datetime(2026, 12, 27, 0, 30, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 12, 26),
+            game_status=1,
+            game_status_text="7:30 pm ET",
+        ),
+    ]
+    for mode, pid in (("FULL_NAME", FULLNAME_PROFILE_ID), ("TRICODE", TRICODE_PROFILE_ID)):
+        rows, meta = build_94col_dataset_for_games(pending_games, mode=mode)
+        rows_to_parquet(rows, storage.parquet_path(pid), game_meta_list=meta)
+
+    # Exact 7 surgically updated outcome cells in COLUMNS_94:
+    #   index 2  (C:  DAILY PRIC  = s03)
+    #   index 88 (CK: Open_Price  = s89)
+    #   index 89 (CL: Close_Price = s90)
+    #   index 90 (CM: Price_Change = s91)
+    #   index 91 (CN: Return_Pct  = s92)
+    #   index 92 (CO: Actual_Dir  = s93)
+    #   index 93 (CP: Twin_Result = s94)
+    seven_outcome_indices = {2, 88, 89, 90, 91, 92, 93}
+    eighty_seven_astro_cols = [
+        c.str_col for i, c in enumerate(COLUMNS_94) if i not in seven_outcome_indices
+    ]
+    assert len(eighty_seven_astro_cols) == 87
+
+    before_snapshots: Dict[str, Dict[str, List[str]]] = {}
+    for pid in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID):
+        tbl_before = pq.read_table(storage.parquet_path(pid))
+        before_snapshots[pid] = {col: tbl_before[col].to_pylist() for col in eighty_seven_astro_cols}
+
+    mock_scoreboard = {
+        "scoreboard": {
+            "gameDate": "2026-12-26",
+            "games": [
+                {
+                    "gameId": "0022600501",
+                    "gameStatus": 3,
+                    "gameStatusText": "Final/OT",
+                    "homeTeam": {"teamTricode": "LAL", "score": 128},
+                    "awayTeam": {"teamTricode": "BOS", "score": 124},
+                },
+                {
+                    "gameId": "0022600502",
+                    "gameStatus": 2,  # Live Q3 -> MUST NOT SETTLE!
+                    "gameStatusText": "Q3 04:12",
+                    "homeTeam": {"teamTricode": "PHX", "score": 88},
+                    "awayTeam": {"teamTricode": "DEN", "score": 91},
+                },
+                {
+                    "gameId": "0022600503",
+                    "gameStatus": 3,
+                    "gameStatusText": "Final",
+                    "homeTeam": {"teamTricode": "NYK", "score": 105},
+                    "awayTeam": {"teamTricode": "MIA", "score": 112},
+                },
+            ],
+        }
+    }
+
+    updater = NBAResultsUpdater(
+        storage=storage,
+        engine=eng,
+        smart_engine=smart,
+        feed_fetcher=lambda: (mock_scoreboard, None),
+    )
+    sync_res = updater.sync_prices(trigger="TEST")
+    assert sync_res["ok"] is True
+    assert sync_res["updated"] is True
+    assert sync_res["newly_settled_count"] == 2
+
+    for pid in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID):
+        tbl_after = pq.read_table(storage.parquet_path(pid))
+        # Verify 100% bit-for-bit preservation of all 87 non-price columns!
+        for col in eighty_seven_astro_cols:
+            assert tbl_after[col].to_pylist() == before_snapshots[pid][col], (
+                f"Non-price column {col} was mutated in {pid}!"
+            )
+
+        gids = tbl_after["game_id"].to_pylist()
+        i1 = gids.index("0022600501")
+        i2 = gids.index("0022600502")
+        i3 = gids.index("0022600503")
+
+        # Game 1: BOS 124 @ LAL 128 -> Home Win UP
+        assert tbl_after["s89"].to_pylist()[i1] == "124"  # Open_Price = Away_Score
+        assert tbl_after["s90"].to_pylist()[i1] == "128"  # Close_Price = Home_Score
+        assert tbl_after["s91"].to_pylist()[i1] == "4"    # Price_Change = Home - Away
+        assert tbl_after["s03"].to_pylist()[i1] == "4"    # DAILY PRIC = Home - Away
+        assert tbl_after["s92"].to_pylist()[i1] == "252"  # Return_Pct = Home + Away
+        assert tbl_after["s93"].to_pylist()[i1] == "UP"
+
+        # Game 2: gameStatus == 2 -> strictly untouched PENDING!
+        assert tbl_after["s93"].to_pylist()[i2] == "PENDING"
+        assert tbl_after["s89"].to_pylist()[i2] == "PENDING"
+        assert tbl_after["s90"].to_pylist()[i2] == "PENDING"
+
+        # Game 3: MIA 112 @ NYK 105 -> Away Win DOWN
+        assert tbl_after["s89"].to_pylist()[i3] == "112"
+        assert tbl_after["s90"].to_pylist()[i3] == "105"
+        assert tbl_after["s91"].to_pylist()[i3] == "-7"
+        assert tbl_after["s03"].to_pylist()[i3] == "-7"
+        assert tbl_after["s92"].to_pylist()[i3] == "217"
+        assert tbl_after["s93"].to_pylist()[i3] == "DOWN"
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-End FastAPI API, Dual Mode Discovery Slots, Reports, Excel & Auth
+# ---------------------------------------------------------------------------
+def test_fastapi_clean_boot_endpoints_xlsx_roundtrip_and_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert ASSET_CODE == "NBA"
+    assert ASSET_NAME_FA == "بسکتبال NBA"
+    assert ASSET_NAME_EN == "NBA Basketball"
+    assert KALSHI_ENABLED is False
+    assert DEFAULT_GOOGLE_SHEET_URL == ""
+    assert PRICE_DECIMALS == 0
+    assert MIN_VALID_PRICE_USD == 50.0
+    assert MAX_VALID_PRICE_USD == 250.0
+
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+    app = create_app(data_dir=tmp_path)
+
+    with TestClient(app) as client:
+        # 1. Clean empty boot & health check
+        health = client.get("/api/health").json()
+        assert health["ok"] is True
+        assert health["asset"] == "NBA"
+        assert health["kalshi_enabled"] is False
+
+        # Zero Kalshi routes exist
+        assert client.get("/api/kalshi/status").status_code == 404
+        assert client.get("/api/autopilot/status").status_code == 404
+
+        profs = client.get("/api/profiles").json()
+        assert profs["ok"] is True
+        assert profs["active_audit"] is None
+        for p in profs["profiles"]:
+            assert p["spreadsheet_url"] == ""
+            assert p["auto_sync_sheets"] is False
+
+        teams_res = client.get("/api/nba/teams").json()
+        assert teams_res["ok"] is True
+        assert teams_res["count"] == 30
+
+        # 2. Populate both FULL_NAME and TRICODE Parquet tables and test all 5 tabs' APIs
+        games = _make_sample_nba_games()
+        storage: StorageManager = app.state.storage
+        for mode, pid in (("FULL_NAME", FULLNAME_PROFILE_ID), ("TRICODE", TRICODE_PROFILE_ID)):
+            rows, meta = build_94col_dataset_for_games(games, mode=mode)
+            rows_to_parquet(rows, storage.parquet_path(pid), game_meta_list=meta)
+
+        aud_fn = client.get("/api/audit?timeframe=FULL_NAME").json()
+        aud_tr = client.get("/api/audit?timeframe=TRICODE").json()
+        assert aud_fn["audit"]["total_rows"] == 14
+        assert aud_tr["audit"]["total_rows"] == 14
+
+        # Independent Discovery 1 & Discovery 2 slots per mode
+        custom_fn_steps = [
+            {"col_key": "DAY", "mode": "exact", "tolerance": 0, "enabled": True},
+            {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 15.5, "enabled": True},
+        ]
+        save_fn = client.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "FULL_NAME",
+                "chain_id": "fullname_discovery_1",
+                "min_samples": 5,
+                "steps": custom_fn_steps,
+            },
+        ).json()
+        assert save_fn["ok"] is True
+        assert save_fn["active_chain_id"] == "fullname_discovery_1"
+
+        # TRICODE discovery slot 1 must remain completely independent (not overwritten by FULL_NAME)
+        tr_chains = client.get("/api/priority-chains?timeframe=TRICODE").json()
+        tr_disc1 = next(c for c in tr_chains["chains"] if c["id"] == "tricode_discovery_1")
+        assert [s["col_key"] for s in tr_disc1["steps"]] != ["DAY", "Channel_B_Score"]
+
+        # Clearing TRICODE discovery slot 1 sets is_empty=True while FULL_NAME discovery slot 1 stays intact
+        clr_tr = client.post(
+            "/api/priority-chains",
+            json={"timeframe": "TRICODE", "delete_chain_id": "tricode_discovery_1"},
+        ).json()
+        tr_disc1_after = next(c for c in clr_tr["chains"] if c["id"] == "tricode_discovery_1")
+        assert tr_disc1_after["is_empty"] is True
+        fn_chains_after = client.get("/api/priority-chains?timeframe=FULL_NAME").json()
+        fn_disc1_after = next(
+            c for c in fn_chains_after["chains"] if c["id"] == "fullname_discovery_1"
+        )
+        assert fn_disc1_after["is_empty"] is False
+        assert [s["col_key"] for s in fn_disc1_after["steps"]] == ["DAY", "Channel_B_Score"]
+
+        # Tab 2: Nightly Signal Board & Suggested 3/3 Combo Candidates + Manual Tab 1 /api/manual/query
+        man_q = json.dumps(
+            {
+                "profile_id": FULLNAME_PROFILE_ID,
+                "timeframe": "FULL_NAME",
+                "target_date": "2026-12-25",
+                "target_game_id": "0022600402",
+                "day_filter": "ALL",
+                "include_today": False,
+                "filters": [],
+                "date_search": "",
+                "page": 1,
+                "page_size": 20,
+                "full_columns": False,
+                "extra_dropdown_cols": [],
+            }
+        )
+        man_res = client.get("/api/manual/query", params={"q": man_q}).json()
+        assert man_res["ok"] is True
+        assert man_res["target_row"]["game_id"] == "0022600402"
+        assert man_res["stats"]["total_rows"] == 11
+        assert all(r["date"] < "2026-12-25" for r in man_res["rows"])
+
+        board = client.get("/api/nba/nightly-board?target_date=2026-12-25").json()
+        assert board["ok"] is True
+        assert board["summary"]["total_games"] == 3
+        assert set(board["combo_baskets"].keys()) == {"FULL_NAME", "TRICODE", "DUAL_3OF3"}
+
+        # Tab 3: Weekly Historical Scorecard broken down by 3/3 & 2/3 + Upcoming PENDING
+        wk_q = json.dumps(
+            {
+                "profile_id": FULLNAME_PROFILE_ID,
+                "timeframe": "FULL_NAME",
+                "window": "all",
+                "min_samples": 3,
+                "include_pending_52": True,
+            }
+        )
+        wk_res = client.get("/api/weekly/schedule", params={"q": wk_q}).json()
+        assert wk_res["ok"] is True
+        assert "tier_3of3" in wk_res["summary"]
+        assert "tier_2of3" in wk_res["summary"]
+
+        # Tab 5: Direct Statistical Comparison FULL_NAME vs TRICODE, Combo Simulator & Report XLSX
+        # (13 total settled games minus Opening Night 2026-11-05 which has 0 prior settled games = 12 walk-forward evaluated games)
+        rep = client.get("/api/nba/analytics-report?window=all").json()
+        assert rep["ok"] is True
+        assert rep["has_both_modes"] is True
+        assert rep["head_to_head"]["evaluated_settled_games"] == 12
+        assert len(rep["teams_audit"]) == 30
+
+        rep_xlsx = client.get("/api/reports/export.xlsx?window=all")
+        assert rep_xlsx.status_code == 200
+        assert rep_xlsx.content[:2] == b"PK"
+
+        # Tab 1: 4-Sheet XLSX Export & Direct 94-Column XLSX Upload Roundtrip
+        exp_q = json.dumps(
+            {
+                "profile_id": FULLNAME_PROFILE_ID,
+                "timeframe": "FULL_NAME",
+                "filters": [],
+                "target_date": "2026-12-25",
+                "target_game_id": "0022600403",
+                "walk_forward": True,
+                "daily_only": True,
+            }
+        )
+        xlsx_resp = client.get("/api/export/xlsx", params={"q": exp_q})
+        assert xlsx_resp.status_code == 200
+        assert xlsx_resp.content[:2] == b"PK"
+
+        create_p = client.post(
+            "/api/profiles",
+            json={
+                "name": "NBA Custom Upload",
+                "symbol": "NBA",
+                "spreadsheet_url": "",
+                "sheet_tab": "NBA_94",
+                "gematria_mode": "FULL_NAME",
+                "auto_sync": False,
+            },
+        ).json()
+        custom_pid = create_p["profile"]["id"]
+
+        wb_up = openpyxl.Workbook()
+        ws_up = wb_up.active
+        ws_up.title = "NBA_94"
+        for row_vals in rows:
+            ws_up.append(row_vals)
+        buf = io.BytesIO()
+        wb_up.save(buf)
+        buf.seek(0)
+
+        up_res = client.post(
+            f"/api/datasets/{custom_pid}/upload",
+            files={
+                "file": (
+                    "nba_94col.xlsx",
+                    buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        ).json()
+        assert up_res["ok"] is True
+        assert up_res["audit"]["columns_count"] == 94
+        assert up_res["audit"]["total_rows"] == 14
+
+        # 3. Optional APP_PASSWORD HMAC Cookie Security Gate
+        monkeypatch.setenv("APP_PASSWORD", "test-nba-secret-2026")
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/schema").status_code == 401
+        login_res = client.post("/api/auth/login", json={"password": "test-nba-secret-2026"})
+        assert login_res.status_code == 200
+        assert client.get("/api/schema").status_code == 200

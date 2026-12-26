@@ -1,0 +1,1209 @@
+export type ActiveTab = 'manual' | 'auto' | 'weekly' | 'optimizer' | 'daily_report';
+export type GematriaMode = 'FULL_NAME' | 'TRICODE';
+export type TimeframeMode = GematriaMode;
+
+export interface ColumnSchemaItem {
+  index: number;
+  excel_letter: string;
+  col_key: string;
+  name: string;
+  persian_label: string;
+  group_id: number;
+  group_title: string;
+  kind: 'categorical' | 'numeric' | 'discrete_numeric' | 'date' | 'blank';
+  has_numeric: boolean;
+  is_outcome: boolean;
+  scanner_eligible: boolean;
+}
+
+export interface DatasetProfile {
+  id: string;
+  name: string;
+  symbol: string;
+  gematria_mode?: GematriaMode;
+  spreadsheet_url: string;
+  spreadsheet_id: string;
+  sheet_tab: string;
+  gid?: string | null;
+  auto_sync_sheets?: boolean;
+  is_default: boolean;
+  has_parquet?: boolean;
+  last_synced_at?: string | null;
+  last_sync_source?: string | null;
+}
+
+export interface DateEntry {
+  date: string;
+  actual_dir: string;
+  weekday: string;
+  games_count?: number;
+  settled_count?: number;
+  up_count?: number;
+  down_count?: number;
+  pending_count?: number;
+}
+
+export interface NBAGameSummary {
+  row_order?: number;
+  game_id: string;
+  date: string;
+  matchup: string;
+  away_tricode: string;
+  home_tricode: string;
+  away_full_name: string;
+  home_full_name: string;
+  arena_name: string;
+  arena_city?: string;
+  arena_tz?: string;
+  is_neutral?: boolean;
+  start_time_et?: string;
+  start_time_local?: string;
+  deg1: number;
+  deg2: number;
+  deg3: number;
+  asc_deg?: number;
+  mc_deg?: number;
+  actual_dir: string;
+  away_score?: number | null;
+  home_score?: number | null;
+  margin?: number | null;
+  total_points?: number | null;
+  game_status?: number;
+  game_status_text?: string;
+}
+
+export interface DatasetAudit {
+  profile_id: string;
+  columns_count: number;
+  total_rows: number;
+  daily_rows: number;
+  weekly_monthly_rows: number;
+  settled_rows: number;
+  up_rows: number;
+  down_rows: number;
+  pending_rows: number;
+  unique_dates_count?: number;
+  min_date: string;
+  max_date: string;
+  last_settled_date: string;
+  first_pending_date: string;
+  dates: DateEntry[];
+  games_by_date?: Record<string, NBAGameSummary[]>;
+  parquet_size_kb: number;
+  query_ms: number;
+}
+
+export interface ManualFilterInput {
+  col_key: string;
+  mode: 'categorical' | 'range';
+  values: string[];
+  tolerance?: number | null;
+  min?: number | string | null;
+  max?: number | string | null;
+  lock_target?: boolean;
+  negate?: boolean;
+  enabled: boolean;
+}
+
+export interface DropdownOption {
+  value: string;
+  count: number;
+  up_count: number;
+  down_count: number;
+  win_rate_pct: number;
+  dominant_dir: 'UP' | 'DOWN' | 'TIE';
+  is_target: boolean;
+}
+
+export interface DropdownMeta {
+  col_key: string;
+  index?: number;
+  excel_letter: string;
+  name: string;
+  short_label: string;
+  persian_label: string;
+  group_id?: number;
+  group_title?: string;
+  kind: string;
+  has_numeric: boolean;
+  is_outcome?: boolean;
+  excel_min: number | null;
+  excel_max: number | null;
+  target_value: string;
+  target_num: number | null;
+  target_count: number;
+  target_up_count?: number;
+  target_down_count?: number;
+  total_distinct?: number;
+  matching_distinct?: number;
+  options: DropdownOption[];
+}
+
+export interface AutoFilterFacetResponse {
+  ok: boolean;
+  profile_id: string;
+  query_ms: number;
+  target_date: string;
+  target_game_id?: string;
+  context_pool_rows: number;
+  facet: DropdownMeta;
+}
+
+export interface NextRecommendation {
+  col_key: string;
+  excel_letter: string;
+  name: string;
+  short_label: string;
+  persian_label: string;
+  value: string;
+  count: number;
+  up_count: number;
+  down_count: number;
+  win_rate_pct: number;
+}
+
+export interface AppliedManualFilter {
+  col_key: string;
+  name: string;
+  persian_label?: string;
+  excel_letter: string;
+  clamped_range?: [number, number] | null;
+  values: string[];
+  tolerance?: number | string | null;
+  min?: number | string | null;
+  max?: number | string | null;
+  lock_target?: boolean;
+  negate?: boolean;
+  after_count?: number;
+  after_up?: number;
+  after_down?: number;
+}
+
+export interface NBATwinGamePoint {
+  game_id: string;
+  date: string;
+  matchup: string;
+  arena_name?: string;
+  actual_dir: 'UP' | 'DOWN';
+  open_price: number;
+  close_price: number;
+  price_change: number;
+  return_pct: number;
+  away_score: number;
+  home_score: number;
+  margin: number;
+  total_points: number;
+  overlap_count?: number;
+  matched_members?: string[];
+}
+
+export interface ScoreProjectionsPayload {
+  timeframe: GematriaMode;
+  gematria_mode: GematriaMode;
+  target_date: string;
+  target_game_id: string;
+  matchup: string;
+  arena_name: string;
+  deg1: number;
+  deg2: number;
+  deg3: number;
+  strict_walk_forward: boolean;
+  max_twin_date: string | null;
+  predicted_dir: 'UP' | 'DOWN';
+  actual_dir: string;
+  total_twins: number;
+  up_twins: number;
+  down_twins: number;
+  aligned_count: number;
+  adverse_count: number;
+  median_away_score: number | null;
+  median_home_score: number | null;
+  median_margin: number | null;
+  p25_margin: number | null;
+  p75_margin: number | null;
+  median_total_points: number | null;
+  twins: NBATwinGamePoint[];
+}
+
+export type ConsensusSizingTier = 'FULL' | 'STRONG' | 'CAUTIOUS' | 'CONTRARIAN';
+
+export interface ConsensusSizingMeta {
+  enabled: boolean;
+  source: string;
+  tier: ConsensusSizingTier;
+  is_combo_eligible?: boolean;
+  predicted_dir: 'UP' | 'DOWN';
+  consensus_dir: 'UP' | 'DOWN';
+  is_aligned_with_consensus: boolean;
+  agree_count: number;
+  aligned_votes: number;
+  reference_agree_count: number;
+  total_members: number;
+  vote_ratio_label: string;
+  raw_multiplier: number;
+  effective_multiplier: number;
+  multiplier: number;
+  badge_text: string;
+  effective_badge_text?: string;
+}
+
+export interface RowSummary {
+  row_order: number;
+  display_rank?: number;
+  timeframe?: GematriaMode;
+  gematria_mode?: GematriaMode;
+  game_id?: string;
+  matchup?: string;
+  away_tricode?: string;
+  home_tricode?: string;
+  away_full_name?: string;
+  home_full_name?: string;
+  arena_name?: string;
+  arena_city?: string;
+  arena_state?: string;
+  arena_tz?: string;
+  arena_lat?: number;
+  arena_lon?: number;
+  is_neutral?: boolean;
+  start_time_utc?: string;
+  start_time_local?: string;
+  start_time_et?: string;
+  deg1?: number;
+  deg2?: number;
+  deg3?: number;
+  home_gem?: number;
+  away_gem?: number;
+  combined_gem?: number;
+  asc_deg?: number;
+  mc_deg?: number;
+  game_status?: number;
+  game_status_text?: string;
+  away_score?: number | null;
+  home_score?: number | null;
+  margin?: number | null;
+  total_points?: number | null;
+  date: string;
+  date_raw: string;
+  day: string;
+  weekday: string;
+  price: number | null;
+  open_price: number | null;
+  close_price: number | null;
+  price_change: number | null;
+  return_pct: number | null;
+  actual_dir: string;
+  prim: string[];
+  final: string[];
+  ele_p: string[];
+  geo_fig: string;
+  cells: Record<string, string>;
+  overlap_count?: number;
+  total_member_overlap_count?: number;
+  matched_members?: string[];
+}
+
+export interface ManualDayResponse {
+  ok: boolean;
+  profile_id: string;
+  timeframe?: GematriaMode;
+  gematria_mode?: GematriaMode;
+  query_ms: number;
+  target_date: string;
+  target_game_id?: string;
+  games_on_date?: NBAGameSummary[];
+  target_day: string;
+  target_day_persian: string;
+  day_filter: string;
+  resolved_day_name: string;
+  include_today: boolean;
+  base_pool_rows: number;
+  target_row: RowSummary;
+  next_recommendation?: NextRecommendation | null;
+  stats: {
+    total_rows: number;
+    up_count: number;
+    down_count: number;
+    avg_up: number;
+    avg_down: number;
+    sum_price_change: number;
+    avg_price_change: number;
+    win_rate_pct: number;
+    dominant_dir: string;
+  };
+  dropdowns: DropdownMeta[];
+  applied_filters: AppliedManualFilter[];
+  pagination: {
+    page: number;
+    page_size: number;
+    total_rows: number;
+    total_pages: number;
+    from_row: number;
+    to_row: number;
+  };
+  rows: RowSummary[];
+  score_projections?: ScoreProjectionsPayload;
+  formula_consensus?: FormulaConsensusPayload | null;
+  consensus_sizing?: ConsensusSizingMeta;
+}
+
+export interface ChainStep {
+  col_key: string;
+  mode: 'exact' | 'range';
+  tolerance: number;
+  enabled: boolean;
+  label?: string;
+}
+
+export interface ColumnDefaultTolerance {
+  col_key: string;
+  eligible: boolean;
+  mode: 'exact' | 'range';
+  tolerance: number;
+  has_numeric_bounds: boolean;
+  excel_min: number | null;
+  excel_max: number | null;
+  family_key: string;
+  family_label: string;
+}
+
+export type EnsemblePoolMode = 'union' | 'aligned';
+
+export interface PriorityChain {
+  id: string;
+  timeframe?: GematriaMode;
+  gematria_mode?: GematriaMode;
+  locked_builtin?: boolean;
+  is_ensemble?: boolean;
+  ensemble_group?: 'base3' | 'ref3' | 'base5' | string;
+  pool_mode?: EnsemblePoolMode;
+  is_discovery_slot?: boolean;
+  discovery_slot?: number;
+  is_empty?: boolean;
+  slot_type?: 'builtin' | 'discovery_1' | 'discovery_2' | 'custom' | 'ensemble' | string;
+  name: string;
+  method_badge: string;
+  order_mode?: 'priority' | 'largest_freq';
+  min_samples: number;
+  max_cap?: number | null;
+  steps: ChainStep[];
+}
+
+export interface EnsembleMemberAnatomyItem {
+  member_index: number;
+  chain_id: string;
+  slot_type: string;
+  short_label: string;
+  name: string;
+  method_badge: string;
+  order_mode: string;
+  min_samples: number;
+  max_cap?: number | null;
+  predicted_dir: 'UP' | 'DOWN';
+  confidence_pct: number;
+  up_count: number;
+  down_count: number;
+  final_count: number;
+  applied_steps: number;
+  skipped_steps: number;
+  applied_preview: string;
+  is_aligned: boolean;
+  pool_status: 'INCLUDED' | 'EXCLUDED_MINORITY' | string;
+  max_twin_date?: string | null;
+}
+
+export interface EnsembleExecutionMeta {
+  ensemble_id: string;
+  name: string;
+  method_badge: string;
+  ensemble_group: 'base3' | 'ref3' | 'base5' | string;
+  pool_mode: EnsemblePoolMode;
+  predicted_dir: 'UP' | 'DOWN';
+  up_votes: number;
+  down_votes: number;
+  agree_count: number;
+  total_members: number;
+  included_members_count: number;
+  excluded_members_count: number;
+  is_unanimous: boolean;
+  vote_badge: string;
+  raw_twins_sum: number;
+  unique_twins_count: number;
+  deduplicated_overlap_removed: number;
+  empty_discovery_slots: string[];
+  overlap_distribution: Record<string, number>;
+  members: EnsembleMemberAnatomyItem[];
+}
+
+export interface EnsembleLeaderboardWindowStats {
+  key: string;
+  label: string;
+  wins: number;
+  losses: number;
+  days: number;
+  dropped: number;
+  win_rate_pct: number;
+  pnl_usd: number;
+  unanimous_games?: number;
+  unanimous_win_rate_pct?: number;
+  avg_confidence_pct: number;
+  avg_unique_twins: number;
+}
+
+export interface EnsembleLeaderboardTargetPreview {
+  target_date: string;
+  target_game_id?: string;
+  matchup?: string;
+  actual_dir: string;
+  outcome: 'WIN' | 'LOSS' | 'PENDING' | 'UNKNOWN';
+  predicted_dir: 'UP' | 'DOWN';
+  up_votes: number;
+  down_votes: number;
+  agree_count: number;
+  total_members: number;
+  is_unanimous: boolean;
+  vote_badge: string;
+  unique_twins: number;
+  raw_twins_sum: number;
+  deduplicated_overlap_removed: number;
+  up_twins: number;
+  down_twins: number;
+  confidence_pct: number;
+}
+
+export interface EnsembleLeaderboardItem {
+  rank: number;
+  chain_id: string;
+  name: string;
+  method_badge: string;
+  timeframe: GematriaMode;
+  gematria_mode?: GematriaMode;
+  is_ensemble: boolean;
+  locked_builtin: boolean;
+  ensemble_group: 'base3' | 'ref3' | 'base5' | string;
+  pool_mode: EnsemblePoolMode;
+  members_count: number;
+  member_labels: string[];
+  empty_discovery_slots: string[];
+  dropped: number;
+  coverage_pct: number;
+  windows: Record<string, EnsembleLeaderboardWindowStats>;
+  w1_key: string;
+  w2_key: string;
+  w3_key: string;
+  w4_key: string;
+  w1_label: string;
+  w2_label: string;
+  w3_label: string;
+  w4_label: string;
+  w1_win_rate: number;
+  w1_wins: number;
+  w1_days: number;
+  w1_dropped: number;
+  w1_pnl_usd: number;
+  w2_win_rate: number;
+  w2_wins: number;
+  w2_days: number;
+  w2_dropped: number;
+  w2_pnl_usd: number;
+  w3_win_rate: number;
+  w3_wins: number;
+  w3_days: number;
+  w3_dropped: number;
+  w3_pnl_usd: number;
+  w4_win_rate: number;
+  w4_wins: number;
+  w4_days: number;
+  w4_dropped: number;
+  w4_pnl_usd: number;
+  tp1_hit_pct: number;
+  tp2_hit_pct: number;
+  unanimous_win_rate_pct?: number;
+  avg_confidence_pct: number;
+  avg_unique_twins: number;
+  pnl_1y_usd: number;
+  composite_score: number;
+  target_preview: EnsembleLeaderboardTargetPreview;
+}
+
+export interface EnsembleLeaderboardResponse {
+  ok: boolean;
+  profile_id: string;
+  query_ms: number;
+  timeframe: GematriaMode;
+  gematria_mode?: GematriaMode;
+  target_date: string;
+  target_game_id?: string;
+  include_self: boolean;
+  strict_walk_forward: boolean;
+  dropped: number;
+  window_keys: string[];
+  window_labels: string[];
+  evaluated_members_count: number;
+  has_discovery_1: boolean;
+  has_discovery_2: boolean;
+  ensembles: EnsembleLeaderboardItem[];
+}
+
+export interface FormulaConsensusItem {
+  chain_id: string;
+  slot_type: 'builtin_1' | 'discovery_1' | 'discovery_2' | string;
+  short_label: string;
+  name: string;
+  predicted_dir: 'UP' | 'DOWN';
+  confidence_pct: number;
+  up_count: number;
+  down_count: number;
+  final_count: number;
+  max_twin_date?: string | null;
+}
+
+export interface FormulaConsensusPayload {
+  ok?: boolean;
+  profile_id?: string;
+  query_ms: number;
+  timeframe: GematriaMode;
+  gematria_mode?: GematriaMode;
+  target_date: string;
+  target_game_id?: string;
+  matchup?: string;
+  strict_walk_forward: boolean;
+  consensus_dir: 'UP' | 'DOWN';
+  agree_count: number;
+  total_evaluated: number;
+  vote_ratio_label?: string;
+  up_votes: number;
+  down_votes: number;
+  is_unanimous: boolean;
+  has_discovery: boolean;
+  badge_text: string;
+  formulas: FormulaConsensusItem[];
+}
+
+export interface AutoStepTrace {
+  step: number;
+  col_key: string;
+  excel_letter: string;
+  name: string;
+  persian_label: string;
+  mode: string;
+  tolerance: number;
+  applied_value: string;
+  clamped_bounds?: [number, number] | null;
+  before_count: number;
+  after_count: number;
+  raw_candidate_count: number;
+  status: 'APPLIED' | 'SKIPPED';
+  status_label: string;
+}
+
+export interface AutoRunResponse {
+  ok: boolean;
+  profile_id: string;
+  timeframe?: GematriaMode;
+  gematria_mode?: GematriaMode;
+  query_ms: number;
+  target_date: string;
+  target_game_id?: string;
+  games_on_date?: NBAGameSummary[];
+  include_today: boolean;
+  is_ensemble?: boolean;
+  chain_id?: string | null;
+  pool_mode?: EnsemblePoolMode | null;
+  ensemble?: EnsembleExecutionMeta | null;
+  min_samples: number;
+  max_cap?: number | null;
+  order_mode?: string;
+  method_badge: string;
+  target_row: RowSummary;
+  predicted_dir: 'UP' | 'DOWN';
+  tie_broken_by?: string | null;
+  actual_dir: string;
+  outcome: 'WIN' | 'LOSS' | 'PENDING' | 'UNKNOWN';
+  up_count: number;
+  down_count: number;
+  final_count: number;
+  win_rate_pct: number;
+  avg_up: number;
+  avg_down: number;
+  avg_price_change: number;
+  steps: AutoStepTrace[];
+  final_rows: RowSummary[];
+  score_projections?: ScoreProjectionsPayload;
+  formula_consensus?: FormulaConsensusPayload | null;
+  consensus_sizing?: ConsensusSizingMeta;
+}
+
+export interface WeeklyDayItem {
+  game_id: string;
+  matchup: string;
+  away_tricode: string;
+  home_tricode: string;
+  away_full_name: string;
+  home_full_name: string;
+  arena_name: string;
+  arena_city?: string;
+  arena_tz?: string;
+  start_time_et?: string;
+  start_time_local?: string;
+  deg1: number;
+  deg2: number;
+  deg3: number;
+  asc_deg?: number;
+  mc_deg?: number;
+  date: string;
+  date_raw: string;
+  week_start_date?: string;
+  week_end_date?: string;
+  day: string;
+  day_persian?: string;
+  weekday: string;
+  away_score?: number | null;
+  home_score?: number | null;
+  open_price?: number | null;
+  close_price?: number | null;
+  price_change: number | null;
+  total_points?: number | null;
+  actual_dir: string;
+  predicted_dir: 'UP' | 'DOWN';
+  predicted_team_tricode?: string;
+  predicted_team_full_name?: string;
+  consensus_tier?: '3/3' | '2/3' | string;
+  is_unanimous_3of3?: boolean;
+  agree_count?: number;
+  total_members?: number;
+  vote_label?: string;
+  tie_broken_by?: string | null;
+  outcome: 'WIN' | 'LOSS' | 'PENDING';
+  pnl_usd: number | null;
+  final_count: number;
+  up_count: number;
+  down_count: number;
+  confidence_pct: number;
+  applied_steps: number;
+  skipped_steps: number;
+  applied_preview: string;
+  geo_fig: string;
+  bcd_phase: string;
+}
+
+export interface WeekBlock {
+  week_number: number;
+  week_monday: string;
+  week_friday: string;
+  total_days: number;
+  settled_days: number;
+  pending_days: number;
+  dropped_days?: number;
+  wins: number;
+  losses: number;
+  games_3of3?: number;
+  wins_3of3?: number;
+  games_2of3?: number;
+  wins_2of3?: number;
+  win_rate_pct: number | null;
+  win_rate_3of3_pct?: number | null;
+  win_rate_2of3_pct?: number | null;
+  pnl_usd: number;
+  days: WeeklyDayItem[];
+}
+
+export interface MonthlyBreakdownItem {
+  month: string;
+  days: number;
+  wins: number;
+  losses: number;
+  net_wins: number;
+  win_rate_pct: number;
+  pnl_usd: number;
+  games_3of3?: number;
+  wins_3of3?: number;
+  win_rate_3of3_pct?: number;
+  games_2of3?: number;
+  wins_2of3?: number;
+  win_rate_2of3_pct?: number;
+}
+
+export interface ConsensusTierScorecard {
+  games: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  share_pct: number;
+  pending_games: number;
+  pending_up: number;
+  pending_down: number;
+}
+
+export interface WeeklyScheduleResponse {
+  ok: boolean;
+  profile_id: string;
+  timeframe?: GematriaMode;
+  gematria_mode?: GematriaMode;
+  chain_name: string;
+  query_ms: number;
+  window: string;
+  order_mode?: string;
+  min_samples: number;
+  coverage_pct: number;
+  dropped_days?: number;
+  start_date?: string;
+  last_settled_date?: string;
+  summary: {
+    settled_days: number;
+    settled_games?: number;
+    settled_wins: number;
+    settled_losses: number;
+    net_wins?: number;
+    dropped_days?: number;
+    coverage_pct?: number;
+    overall_win_rate_pct: number;
+    tier_3of3?: ConsensusTierScorecard;
+    tier_2of3?: ConsensusTierScorecard;
+    up_signals?: {
+      wins: number;
+      losses: number;
+      total: number;
+      win_rate_pct: number;
+    };
+    down_signals?: {
+      wins: number;
+      losses: number;
+      total: number;
+      win_rate_pct: number;
+    };
+    total_pnl_usd: number;
+    settled_weeks_count: number;
+    weeks_80_plus: number;
+    weeks_90_plus?: number;
+    pending_days: number;
+    pending_games?: number;
+    pending_up: number;
+    pending_down: number;
+  };
+  monthly_breakdown: MonthlyBreakdownItem[];
+  weeks: WeekBlock[];
+}
+
+export interface OptimizedChainCandidate {
+  rank: number;
+  timeframe?: GematriaMode;
+  gematria_mode?: GematriaMode;
+  steps_count: number;
+  lead_col_key?: string;
+  lead_col_name?: string;
+  lead_excel_letter?: string;
+  lead_family_key?: string;
+  lead_family_label?: string;
+  w1_key?: string;
+  w2_key?: string;
+  w3_key?: string;
+  w4_key?: string;
+  w1_label?: string;
+  w2_label?: string;
+  w3_label?: string;
+  w4_label?: string;
+  w1_win_rate?: number;
+  w1_wins?: number;
+  w1_days?: number;
+  w1_pnl_usd?: number;
+  w2_win_rate?: number;
+  w2_wins?: number;
+  w2_days?: number;
+  w2_pnl_usd?: number;
+  w3_win_rate?: number;
+  w3_wins?: number;
+  w3_days?: number;
+  w3_pnl_usd?: number;
+  w4_win_rate?: number;
+  w4_wins?: number;
+  w4_days?: number;
+  w4_pnl_usd?: number;
+  win_rate_1m: number;
+  wins_1m: number;
+  days_1m: number;
+  win_rate_3m: number;
+  wins_3m: number;
+  days_3m: number;
+  win_rate_6m?: number;
+  wins_6m?: number;
+  days_6m?: number;
+  win_rate_1y?: number;
+  wins_1y?: number;
+  days_1y?: number;
+  pnl_1y_usd?: number;
+  tp1_hit_pct?: number;
+  avg_confidence_pct?: number;
+  coverage_pct: number;
+  chain_title: string;
+  steps: ChainStep[];
+}
+
+export interface OptimizerResponse {
+  ok: boolean;
+  profile_id: string;
+  timeframe?: GematriaMode;
+  gematria_mode?: GematriaMode;
+  query_ms: number;
+  target_window: string;
+  window_keys?: string[];
+  window_labels?: string[];
+  evaluated_candidates: number;
+  min_samples: number;
+  max_steps: number;
+  require_day_first?: boolean;
+  chains: OptimizedChainCandidate[];
+}
+
+// ---- Official NBA Results Sync (`cdn.nba.com`, `gameStatus == 3` Final + OT) ----
+export interface PriceSyncStatus {
+  symbol: string;
+  feed_source?: string;
+  last_settled_date: string | null;
+  last_settled_game_id?: string | null;
+  last_settled_matchup?: string | null;
+  last_settled_close: number | null;
+  last_settled_open?: number | null;
+  last_settled_change?: number | null;
+  last_settled_return_pct?: number | null;
+  last_settled_dir?: string | null;
+  settled_games_count?: number;
+  pending_games_count?: number;
+  last_sync_utc: string | null;
+  last_sync_et: string | null;
+  last_status: string;
+  last_message: string;
+  last_error?: string | null;
+  newly_settled_count?: number;
+  newly_settled_dates?: string[];
+}
+
+export interface PriceSyncResponse {
+  ok: boolean;
+  synced: boolean;
+  updated: boolean;
+  profile_id: string;
+  symbol: string;
+  trigger: string;
+  newly_settled_count: number;
+  newly_settled_dates: string[];
+  latest_settled_date: string | null;
+  message: string;
+  price_sync: PriceSyncStatus;
+  audit?: DatasetAudit | null;
+}
+
+export interface NBASeasonSyncResponse {
+  ok: boolean;
+  season_year: string;
+  total_games: number;
+  settled_games: number;
+  pending_games: number;
+  home_wins_up: number;
+  away_wins_down: number;
+  min_date: string;
+  max_date: string;
+  message: string;
+  fullname_audit?: DatasetAudit | null;
+  tricode_audit?: DatasetAudit | null;
+  profiles_state?: {
+    active_profile_id: string;
+    profiles: DatasetProfile[];
+  };
+  price_sync?: PriceSyncStatus;
+}
+
+// ---- Tab 2: Nightly Signal Board & Suggested `3/3` Combo Candidates ----
+export interface NightlyModeGameEval {
+  gematria_mode: GematriaMode;
+  chain_id: string;
+  chain_name: string;
+  deg1: number;
+  deg2: number;
+  deg3: number;
+  home_gem: number;
+  away_gem: number;
+  combined_gem: number;
+  predicted_dir: 'UP' | 'DOWN';
+  predicted_team_tricode: string;
+  predicted_team_full_name: string;
+  predicted_label_fa: string;
+  confidence_pct: number;
+  up_count: number;
+  down_count: number;
+  final_count: number;
+  agree_count: number;
+  total_members: number;
+  vote_label: string;
+  consensus_tier: '3/3' | '2/3';
+  is_3of3: boolean;
+  outcome: 'WIN' | 'LOSS' | 'PENDING';
+  member_votes: Array<{
+    short_label: string;
+    predicted_dir: 'UP' | 'DOWN';
+    confidence_pct: number;
+    final_count: number;
+  }>;
+}
+
+export interface NightlyComboLegItem {
+  game_id: string;
+  matchup: string;
+  arena_name: string;
+  start_time_et: string;
+  predicted_dir: 'UP' | 'DOWN';
+  predicted_team_tricode: string;
+  predicted_team_full_name: string;
+  predicted_label_fa: string;
+  confidence_pct: number;
+  final_count: number;
+  vote_label: string;
+  outcome: 'WIN' | 'LOSS' | 'PENDING';
+  away_score: number | null;
+  home_score: number | null;
+  dual_3of3_lock: boolean;
+}
+
+export interface NightlyComboTicket {
+  leg_count: number;
+  title: string;
+  legs: NightlyComboLegItem[];
+  combined_empirical_prob_pct: number;
+  breakeven_decimal_odds: number | null;
+  outcome: 'WIN' | 'LOSS' | 'PENDING';
+}
+
+export interface NightlyBoardGameRow {
+  game_id: string;
+  date: string;
+  matchup: string;
+  away_tricode: string;
+  home_tricode: string;
+  away_full_name: string;
+  home_full_name: string;
+  arena_name: string;
+  arena_city: string;
+  arena_state: string;
+  arena_tz: string;
+  is_neutral: boolean;
+  start_time_et: string;
+  start_time_local: string;
+  asc_deg: number;
+  mc_deg: number;
+  actual_dir: string;
+  away_score: number | null;
+  home_score: number | null;
+  margin: number | null;
+  total_points: number | null;
+  game_status: number;
+  game_status_text: string;
+  full_name: NightlyModeGameEval | null;
+  tricode: NightlyModeGameEval | null;
+  modes_agree: boolean;
+  dual_3of3_lock: boolean;
+}
+
+export interface NightlySignalBoardResponse {
+  ok: boolean;
+  has_data: boolean;
+  target_date: string;
+  strict_walk_forward?: boolean;
+  fullname_chain?: { id: string; name: string };
+  tricode_chain?: { id: string; name: string };
+  summary: {
+    total_games: number;
+    fullname_3of3_count?: number;
+    tricode_3of3_count?: number;
+    dual_agree_count?: number;
+    dual_3of3_lock_count?: number;
+    fullname_settled_games?: number;
+    fullname_settled_wins?: number;
+    fullname_win_rate_pct?: number | null;
+    tricode_settled_games?: number;
+    tricode_settled_wins?: number;
+    tricode_win_rate_pct?: number | null;
+  };
+  combo_baskets: Record<
+    'FULL_NAME' | 'TRICODE' | 'DUAL_3OF3',
+    {
+      candidates_3of3: NightlyComboLegItem[];
+      combo_2leg: NightlyComboTicket | null;
+      combo_3leg: NightlyComboTicket | null;
+    }
+  >;
+  games: NightlyBoardGameRow[];
+  query_ms: number;
+}
+
+// ---- Tab 5: Direct Statistical Comparison `FULL_NAME` vs `TRICODE`, Combo Simulator & 30-Team Audit ----
+export interface NBATeamAuditItem {
+  tricode: string;
+  full_name: string;
+  conference: string;
+  division: string;
+  arena_name: string;
+  arena_city: string;
+  arena_state: string;
+  lat: number;
+  lon: number;
+  tz: string;
+  full_name_gem: number;
+  full_name_deg: number;
+  tricode_gem: number;
+  tricode_deg: number;
+  settled_games?: number;
+  full_name_wins?: number;
+  full_name_win_rate_pct?: number;
+  tricode_wins?: number;
+  tricode_win_rate_pct?: number;
+  full_name_3of3_win_rate_pct?: number;
+  tricode_3of3_win_rate_pct?: number;
+}
+
+export interface AnalyticsModeSummary {
+  gematria_mode: GematriaMode;
+  chain_id: string;
+  chain_name: string;
+  games: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  tier_3of3: {
+    games: number;
+    wins: number;
+    losses: number;
+    win_rate_pct: number;
+    share_pct: number;
+  };
+  tier_2of3: {
+    games: number;
+    wins: number;
+    losses: number;
+    win_rate_pct: number;
+    share_pct: number;
+  };
+  home_up: { games: number; wins: number; losses: number; win_rate_pct: number };
+  away_down: { games: number; wins: number; losses: number; win_rate_pct: number };
+  last_14d_win_rate_pct: number;
+  last_14d_games: number;
+  last_30d_win_rate_pct: number;
+  last_30d_games: number;
+  last_60d_win_rate_pct: number;
+  last_60d_games: number;
+}
+
+export interface ComboSimulatorModeResult {
+  mode: string;
+  top_2leg: {
+    eligible_nights: number;
+    wins: number;
+    losses: number;
+    win_rate_pct: number;
+    breakeven_decimal_odds: number | null;
+    max_win_streak: number;
+  };
+  top_3leg: {
+    eligible_nights: number;
+    wins: number;
+    losses: number;
+    win_rate_pct: number;
+    breakeven_decimal_odds: number | null;
+    max_win_streak: number;
+  };
+  all_pairs_2leg: {
+    eligible_nights: number;
+    total_combos: number;
+    wins: number;
+    losses: number;
+    win_rate_pct: number;
+    breakeven_decimal_odds: number | null;
+  };
+  all_triples_3leg: {
+    eligible_nights: number;
+    total_combos: number;
+    wins: number;
+    losses: number;
+    win_rate_pct: number;
+    breakeven_decimal_odds: number | null;
+  };
+  recent_nightly_combos: Array<{
+    date: string;
+    mode: string;
+    count_3of3: number;
+    wins_3of3: number;
+    top_2leg_outcome: 'WIN' | 'LOSS';
+    top_2leg_summary: string;
+    top_3leg_outcome: 'WIN' | 'LOSS' | 'N/A';
+    top_3leg_summary: string;
+  }>;
+}
+
+export interface AnalyticsReportResponse {
+  ok: boolean;
+  has_both_modes: boolean;
+  strict_walk_forward?: boolean;
+  window: string;
+  head_to_head: {
+    evaluated_settled_games: number;
+    date_from: string;
+    date_to: string;
+    full_name: AnalyticsModeSummary;
+    tricode: AnalyticsModeSummary;
+    leader_overall: 'FULL_NAME' | 'TRICODE' | 'TIE';
+    delta_overall_pct: number;
+    leader_3of3: 'FULL_NAME' | 'TRICODE' | 'TIE';
+    delta_3of3_pct: number;
+    dual_agree: { games: number; wins: number; losses: number; win_rate_pct: number; share_pct: number };
+    dual_3of3: { games: number; wins: number; losses: number; win_rate_pct: number; share_pct: number };
+    disagree: {
+      games: number;
+      full_name_wins: number;
+      tricode_wins: number;
+      full_name_win_rate_pct: number;
+      tricode_win_rate_pct: number;
+    };
+  } | null;
+  combo_simulator: Record<'FULL_NAME' | 'TRICODE' | 'DUAL_3OF3', ComboSimulatorModeResult> | null;
+  monthly_comparison: Array<{
+    month: string;
+    games: number;
+    full_name_wins: number;
+    full_name_win_rate_pct: number;
+    tricode_wins: number;
+    tricode_win_rate_pct: number;
+    full_name_3of3_games: number;
+    full_name_3of3_win_rate_pct: number;
+    tricode_3of3_games: number;
+    tricode_3of3_win_rate_pct: number;
+    dual_3of3_games: number;
+    dual_3of3_win_rate_pct: number;
+  }>;
+  teams_audit: NBATeamAuditItem[];
+  games_comparison: Array<{
+    date: string;
+    game_id: string;
+    matchup: string;
+    arena_name: string;
+    away_score: number | null;
+    home_score: number | null;
+    actual_dir: string;
+    fn_dir: 'UP' | 'DOWN';
+    fn_vote: string;
+    fn_is_3of3: boolean;
+    fn_conf: number;
+    fn_outcome: string;
+    fn_deg1: number;
+    fn_deg2: number;
+    fn_deg3: number;
+    tr_dir: 'UP' | 'DOWN';
+    tr_vote: string;
+    tr_is_3of3: boolean;
+    tr_conf: number;
+    tr_outcome: string;
+    tr_deg1: number;
+    tr_deg2: number;
+    tr_deg3: number;
+    modes_agree: boolean;
+    dual_3of3: boolean;
+  }>;
+  query_ms: number;
+}
