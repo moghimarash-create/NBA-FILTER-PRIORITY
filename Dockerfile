@@ -21,10 +21,13 @@ COPY requirements.txt ./
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
+    libstdc++6 \
     gcc \
+    g++ \
     libc6-dev \
     && pip install --no-cache-dir -r requirements.txt \
-    && apt-get purge -y --auto-remove gcc libc6-dev \
+    && apt-get purge -y --auto-remove gcc g++ libc6-dev \
+    && python -c "import swisseph, duckdb, curl_cffi; print('Runtime native modules OK')" \
     && rm -rf /var/lib/apt/lists/*
 
 COPY backend/ ./backend/
