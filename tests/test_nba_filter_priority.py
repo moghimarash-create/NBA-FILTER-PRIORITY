@@ -757,3 +757,396 @@ def test_fastapi_clean_boot_endpoints_xlsx_roundtrip_and_auth(
         login_res = client.post("/api/auth/login", json={"password": "test-nba-secret-2026"})
         assert login_res.status_code == 200
         assert client.get("/api/schema").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 7. 5-Season 113-Column Google Sheets Sync, Season Windows & Locked Base 1
+# ---------------------------------------------------------------------------
+def test_113col_5season_sheets_sync_windows_and_locked_base1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.asset_config import DEFAULT_FULLNAME_SHEET_TAB, DEFAULT_TRICODE_SHEET_TAB
+    from backend.smart_narrowing import DEFAULT_TRICODE_PRIORITY_CHAINS
+
+    # 1. Verify Silver formula is replaced by NBA team-centric Base 1 in both modes
+    expected_base1_cols = [
+        "DAY",
+        "BCD_Phase",
+        "Spread_Regime",
+        "Ruler_Sync",
+        "Channel_B_Score",
+        "Channel_C_Score",
+    ]
+    assert [s["col_key"] for s in DEFAULT_FULLNAME_PRIORITY_CHAINS[0]["steps"]] == expected_base1_cols
+    assert [s["col_key"] for s in DEFAULT_TRICODE_PRIORITY_CHAINS[0]["steps"]] == expected_base1_cols
+    assert DEFAULT_FULLNAME_SHEET_TAB == "NBA_113COL_UPLOADER_FULLNAME"
+    assert DEFAULT_TRICODE_SHEET_TAB == "NBA_113COL_UPLOADER_TRICODE"
+
+    # Build a synthetic 5-season 113-column dataset spanning 2022-23..2026-27:
+    #   - 8 historical games in 2022-23..2025-26 (including LAC at historical Crypto.com Arena in 2022-23)
+    #   - 4 settled games in current season 2026-27 (including LAC at Intuit Dome)
+    #   - 2 PENDING games in 2026-27
+    multi_season_games: List[NBAScheduledGameInput] = [
+        NBAScheduledGameInput(
+            game_id="0022200001",
+            home_tricode="LAC",
+            away_tricode="LAL",
+            start_time_utc=dt.datetime(2022, 10, 21, 2, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2022, 10, 20),
+            game_status=3,
+            game_status_text="Final",
+            home_score=103,
+            away_score=97,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022200102",
+            home_tricode="BOS",
+            away_tricode="PHI",
+            start_time_utc=dt.datetime(2022, 11, 18, 0, 30, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2022, 11, 17),
+            game_status=3,
+            game_status_text="Final",
+            home_score=126,
+            away_score=117,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022300201",
+            home_tricode="DEN",
+            away_tricode="PHX",
+            start_time_utc=dt.datetime(2023, 12, 8, 2, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2023, 12, 7),
+            game_status=3,
+            game_status_text="Final",
+            home_score=118,
+            away_score=111,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022300415",
+            home_tricode="NYK",
+            away_tricode="MIA",
+            start_time_utc=dt.datetime(2024, 1, 26, 0, 30, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2024, 1, 25),
+            game_status=3,
+            game_status_text="Final",
+            home_score=125,
+            away_score=109,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022400111",
+            home_tricode="GSW",
+            away_tricode="DAL",
+            start_time_utc=dt.datetime(2024, 11, 15, 3, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2024, 11, 14),
+            game_status=3,
+            game_status_text="Final",
+            home_score=120,
+            away_score=117,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022400512",
+            home_tricode="MIL",
+            away_tricode="IND",
+            start_time_utc=dt.datetime(2025, 2, 7, 1, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2025, 2, 6),
+            game_status=3,
+            game_status_text="Final",
+            home_score=112,
+            away_score=119,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022500199",
+            home_tricode="OKC",
+            away_tricode="MIN",
+            start_time_utc=dt.datetime(2025, 11, 21, 1, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2025, 11, 20),
+            game_status=3,
+            game_status_text="Final",
+            home_score=116,
+            away_score=108,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022500688",
+            home_tricode="CLE",
+            away_tricode="TOR",
+            start_time_utc=dt.datetime(2026, 3, 6, 0, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 3, 5),
+            game_status=3,
+            game_status_text="Final",
+            home_score=121,
+            away_score=105,
+        ),
+        # Current Season 2026-27 (4 settled + 2 PENDING)
+        NBAScheduledGameInput(
+            game_id="0022600055",
+            home_tricode="LAC",
+            away_tricode="PHX",
+            start_time_utc=dt.datetime(2026, 10, 30, 2, 30, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 10, 29),
+            game_status=3,
+            game_status_text="Final",
+            home_score=115,
+            away_score=109,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022600210",
+            home_tricode="BOS",
+            away_tricode="NYK",
+            start_time_utc=dt.datetime(2026, 12, 4, 0, 30, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 12, 3),
+            game_status=3,
+            game_status_text="Final",
+            home_score=118,
+            away_score=110,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022600350",
+            home_tricode="LAL",
+            away_tricode="GSW",
+            start_time_utc=dt.datetime(2026, 12, 18, 3, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 12, 17),
+            game_status=3,
+            game_status_text="Final",
+            home_score=124,
+            away_score=119,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022600401",
+            home_tricode="DEN",
+            away_tricode="DAL",
+            start_time_utc=dt.datetime(2026, 12, 25, 2, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 12, 24),
+            game_status=3,
+            game_status_text="Final",
+            home_score=122,
+            away_score=114,
+        ),
+        NBAScheduledGameInput(
+            game_id="0022600501",
+            home_tricode="MIA",
+            away_tricode="ORL",
+            start_time_utc=dt.datetime(2026, 12, 29, 0, 30, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 12, 28),
+            game_status=1,
+            game_status_text="7:30 pm ET",
+        ),
+        NBAScheduledGameInput(
+            game_id="0022600502",
+            home_tricode="HOU",
+            away_tricode="SAS",
+            start_time_utc=dt.datetime(2026, 12, 29, 1, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 12, 28),
+            game_status=1,
+            game_status_text="8:00 pm ET",
+        ),
+    ]
+
+    extra_19_headers = [
+        "GAME_ID",
+        "AWAY_TRICODE",
+        "HOME_TRICODE",
+        "MATCHUP",
+        "ARENA_NAME",
+        "ARENA_CITY",
+        "ARENA_STATE",
+        "ARENA_TZ",
+        "ARENA_LAT",
+        "ARENA_LON",
+        "IS_NEUTRAL",
+        "START_TIME_UTC",
+        "START_TIME_LOCAL",
+        "START_TIME_ET",
+        "DEG1",
+        "DEG2",
+        "DEG3",
+        "ASC_DEG",
+        "MC_DEG",
+    ]
+
+    mock_tabs: Dict[str, List[List[str]]] = {}
+    for mode, tab_name in (
+        ("FULL_NAME", "NBA_113COL_UPLOADER_FULLNAME"),
+        ("TRICODE", "NBA_113COL_UPLOADER_TRICODE"),
+    ):
+        rows_94, meta_list = build_94col_dataset_for_games(multi_season_games, mode=mode)
+        rows_113: List[List[str]] = [list(rows_94[0]) + extra_19_headers]
+        for idx, (r94, m) in enumerate(zip(rows_94[1:], meta_list)):
+            r_copy = list(r94)
+            # Explicitly inject 4-digit leading-zero GEO-FIG, Match_Score_Pct, Is_Same_Weekday & Twin_Result
+            r_copy[18] = "0001" if idx % 2 == 0 else "0010"
+            r_copy[66] = "SAME_DAY"
+            r_copy[85] = "74.45"
+            r_copy[87] = "62.50" if idx > 0 else "N/A"
+            if r_copy[92] in ("UP", "DOWN"):
+                r_copy[93] = "WIN" if idx % 2 == 0 else "LOSS"
+            is_2022_lac = str(m["game_id"]) == "0022200001"
+            extra_vals = [
+                str(m["game_id"]),
+                str(m["away_tricode"]),
+                str(m["home_tricode"]),
+                str(m["matchup"]),
+                "Crypto.com Arena" if is_2022_lac else str(m["arena_name"]),
+                "Los Angeles" if is_2022_lac else str(m["arena_city"]),
+                str(m["arena_state"]),
+                str(m["arena_tz"]),
+                "34.0430" if is_2022_lac else str(m["arena_lat"]),
+                "-118.2673" if is_2022_lac else str(m["arena_lon"]),
+                "TRUE" if m.get("is_neutral") else "FALSE",
+                str(m["start_time_utc"]),
+                str(m["start_time_local"]),
+                str(m["start_time_et"]),
+                str(m["deg1"]),
+                str(m["deg2"]),
+                str(m["deg3"]),
+                str(m["asc_deg"]),
+                str(m["mc_deg"]),
+            ]
+            assert len(r_copy) + len(extra_vals) == 113
+            rows_113.append(r_copy + extra_vals)
+        mock_tabs[tab_name] = rows_113
+
+    def _fake_fetch_sheet(
+        spreadsheet_url_or_id: str, sheet_tab: str, gid=None, timeout_sec: float = 90.0
+    ):
+        assert "1TestSpreadsheetId5SeasonNBA113Cols" in spreadsheet_url_or_id
+        assert sheet_tab in mock_tabs
+        return mock_tabs[sheet_tab], "service_account_readonly"
+
+    monkeypatch.setattr("backend.main.fetch_google_sheet_readonly", _fake_fetch_sheet)
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+
+    app = create_app(data_dir=tmp_path)
+    with TestClient(app) as client:
+        # Legacy 1-season endpoint must be removed (404 on GET; 404/405 on POST when SPA GET fallback is mounted)
+        assert client.get("/api/nba/sync-season").status_code == 404
+        assert client.post("/api/nba/sync-season", json={}).status_code in (404, 405)
+
+        # Initial /api/sheets/config must be empty & auto_sync_sheets == False
+        cfg0 = client.get("/api/sheets/config").json()
+        assert cfg0["ok"] is True
+        assert cfg0["sheets_config"]["spreadsheet_url"] == ""
+        assert cfg0["sheets_config"]["auto_sync_sheets"] is False
+        assert cfg0["sheets_config"]["fullname_tab"] == "NBA_113COL_UPLOADER_FULLNAME"
+        assert cfg0["sheets_config"]["tricode_tab"] == "NBA_113COL_UPLOADER_TRICODE"
+
+        # Save sheet URL into /app/data/sheets_config.json and trigger atomic dual-tab 113-col sync
+        sync_resp = client.post(
+            "/api/sheets/config",
+            json={
+                "spreadsheet_url": "https://docs.google.com/spreadsheets/d/1TestSpreadsheetId5SeasonNBA113Cols/edit",
+                "fullname_tab": "NBA_113COL_UPLOADER_FULLNAME",
+                "tricode_tab": "NBA_113COL_UPLOADER_TRICODE",
+                "sync_now": True,
+            },
+        ).json()
+        assert sync_resp["ok"] is True
+        assert sync_resp["sync_result"]["synced"] is True
+        assert sync_resp["sync_result"]["fullname_audit"]["total_rows"] == 14
+        assert sync_resp["sync_result"]["fullname_audit"]["settled_rows"] == 12
+        assert sync_resp["sync_result"]["fullname_audit"]["pending_rows"] == 2
+        assert sync_resp["sync_result"]["tricode_audit"]["total_rows"] == 14
+
+        # Also test direct header button endpoint POST /api/sheets/sync
+        direct_sync = client.post("/api/sheets/sync", json={}).json()
+        assert direct_sync["ok"] is True
+        assert direct_sync["synced"] is True
+        assert direct_sync["fullname_audit"]["total_rows"] == 14
+        assert direct_sync["tricode_audit"]["total_rows"] == 14
+
+        # Verify persisted /app/data/sheets_config.json
+        sheets_json = json.loads((tmp_path / "sheets_config.json").read_text(encoding="utf-8"))
+        assert sheets_json["spreadsheet_id"] == "1TestSpreadsheetId5SeasonNBA113Cols"
+        assert sheets_json["auto_sync_sheets"] is False
+
+        # Verify 113-col fidelity in Parquet: leading-zero GEO-FIG ("0001"/"0010"), Match_Score_Pct,
+        # Twin_Result, 10-digit GAME_ID ("0022200001"), and time-aware LAC arena (Crypto.com Arena in 2022 vs Intuit Dome in 2026)
+        storage: StorageManager = app.state.storage
+        for pid in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID):
+            tbl = pq.read_table(storage.parquet_path(pid))
+            gids = tbl["game_id"].to_pylist()
+            assert gids[0] == "0022200001"
+            idx_2022_lac = gids.index("0022200001")
+            idx_2026_lac = gids.index("0022600055")
+            assert tbl["arena_name"].to_pylist()[idx_2022_lac] == "Crypto.com Arena"
+            assert tbl["arena_name"].to_pylist()[idx_2026_lac] == "Intuit Dome"
+            assert tbl["s19"].to_pylist()[0] == "0001"
+            assert tbl["s19"].to_pylist()[1] == "0010"
+            assert tbl["s67"].to_pylist()[1] == "SAME_DAY"
+            assert tbl["s86"].to_pylist()[1] == "74.45"
+            assert tbl["s88"].to_pylist()[1] == "62.50"
+            assert tbl["s94"].to_pylist()[1] == "LOSS"
+            assert tbl["asc_deg"].to_pylist()[idx_2026_lac] > 0.0 or tbl["mc_deg"].to_pylist()[idx_2026_lac] > 0.0
+
+        # Verify 5-season Walk-Forward windows: `season_2026_27` vs `all`
+        rep_season = client.get("/api/nba/analytics-report?window=season_2026_27").json()
+        rep_all = client.get("/api/nba/analytics-report?window=all").json()
+        assert rep_season["ok"] is True
+        assert rep_all["ok"] is True
+        # In 2026-27 there are 4 settled games, and ALL 4 have 8+ prior settled games from 2022-26!
+        assert rep_season["head_to_head"]["evaluated_settled_games"] == 4
+        # Across all 5 seasons there are 12 settled games; game #1 (2022-10-20) has 0 prior settled games -> 11 evaluated
+        assert rep_all["head_to_head"]["evaluated_settled_games"] == 11
+
+        wk_season = client.post(
+            "/api/weekly/schedule",
+            json={"timeframe": "TRICODE", "window": "season_2026_27", "min_samples": 3},
+        ).json()
+        wk_all = client.post(
+            "/api/weekly/schedule",
+            json={"timeframe": "TRICODE", "window": "all", "min_samples": 3},
+        ).json()
+        assert wk_season["ok"] is True
+        assert wk_all["ok"] is True
+        assert wk_season["summary"]["settled_games"] == 4
+        assert wk_all["summary"]["settled_games"] >= 11
+
+        # Verify locked Base 1 save (`[🔒 ذخیره در پایه ۱]`) persists into priority_chains.json,
+        # updates ens_ref3_aligned member #1, keeps TRICODE Base 1 untouched, and cannot be deleted!
+        custom_b1_steps = [
+            {"col_key": "DAY", "mode": "exact", "tolerance": 0, "enabled": True},
+            {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0, "enabled": True},
+        ]
+        save_b1 = client.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "FULL_NAME",
+                "chain_id": "nba-fullname-base-1",
+                "min_samples": 3,
+                "steps": custom_b1_steps,
+            },
+        ).json()
+        assert save_b1["ok"] is True
+        assert save_b1["active_chain_id"] == "nba-fullname-base-1"
+        fn_b1 = next(c for c in save_b1["chains"] if c["id"] == "nba-fullname-base-1")
+        assert fn_b1["is_custom_base1"] is True
+        assert [s["col_key"] for s in fn_b1["steps"]] == ["DAY", "Ruler_Sync"]
+
+        # TRICODE Base 1 must remain on the default 6-step NBA formula
+        tr_state = client.get("/api/priority-chains?timeframe=TRICODE").json()
+        tr_b1 = next(c for c in tr_state["chains"] if c["id"] == "nba-tricode-base-1")
+        assert [s["col_key"] for s in tr_b1["steps"]] == expected_base1_cols
+
+        # Deleting Base 1 must fail with HTTP 400
+        del_b1_resp = client.post(
+            "/api/priority-chains",
+            json={"timeframe": "FULL_NAME", "delete_chain_id": "nba-fullname-base-1"},
+        )
+        assert del_b1_resp.status_code == 400
+
+        # Evaluating ens_ref3_aligned on 2026-12-24 via /api/auto/run must use the newly saved Base 1 steps as Member #1
+        eval_ens = client.post(
+            "/api/auto/run",
+            json={
+                "timeframe": "FULL_NAME",
+                "target_date": "2026-12-24",
+                "target_game_id": "0022600401",
+                "chain_id": "ens_ref3_aligned",
+                "min_samples": 3,
+            },
+        ).json()
+        assert eval_ens["ok"] is True
+        assert eval_ens["is_ensemble"] is True
+        assert eval_ens["ensemble"]["members"][0]["chain_id"] == "nba-fullname-base-1"
+        assert "Ruler_Sync" in eval_ens["ensemble"]["members"][0]["name"]
+        assert eval_ens["formula_consensus"]["formulas"][0]["chain_id"] == "nba-fullname-base-1"
+        assert "Ruler_Sync" in eval_ens["formula_consensus"]["formulas"][0]["name"]
+

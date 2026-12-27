@@ -103,6 +103,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   const [addTol, setAddTol] = useState<string>('0');
   const [saveNewName, setSaveNewName] = useState<string>('');
   const [showSaveModal, setShowSaveModal] = useState<boolean>(false);
+  const [confirmBase1Open, setConfirmBase1Open] = useState<boolean>(false);
 
   const isTricode = timeframe === 'TRICODE';
   const isEnsembleActive = Boolean(activeChain?.is_ensemble);
@@ -239,6 +240,23 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
     setAddTol('0');
   };
 
+  const handleConfirmSaveIntoBase1 = async () => {
+    if (!activeChain || activeChain.is_ensemble || steps.length === 0) return;
+    const base1Id = isTricode ? 'nba-tricode-base-1' : 'nba-fullname-base-1';
+    await onSaveChain({
+      chain_id: base1Id,
+      method_badge: isTricode ? 'NBA-TRICODE-BASE1' : 'NBA-FULLNAME-BASE1',
+      order_mode: workingOrderMode,
+      min_samples: minSamples,
+      max_cap: activeChain.max_cap ?? null,
+      steps,
+    });
+    setConfirmBase1Open(false);
+    onNotify(
+      `فرمول فعلی (${timeframe}) با موفقیت در «🔒 فرمول پایه ۱» (/app/data/priority_chains.json) قفل و عضو اول توافق مرجع ۳تایی شد.`
+    );
+  };
+
   const handleSaveIntoDiscoverySlot = async (slotNum: 1 | 2) => {
     if (!activeChain || activeChain.is_ensemble) return;
     const slotId = isTricode ? `tricode_discovery_${slotNum}` : `fullname_discovery_${slotNum}`;
@@ -251,7 +269,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
       steps,
     });
     onNotify(
-      `فرمول فعلی (${timeframe}) با موفقیت در اسلات «🧪 فرمول کشف ${slotNum}» ذخیره و فعال شد.`
+      `فرمول فعلی (${timeframe}) با موفقیت در اسلات «🧪 فرمول کشف ${slotNum}» ذخیره شد.`
     );
   };
 
@@ -284,9 +302,10 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
 
   const windowOptions: ReadonlyArray<readonly [string, string]> = [
     ['14d', '۱۴ روز اخیر'],
-    ['1m', '۳۰ روز اخیر'],
-    ['3m', '۹۰ روز اخیر'],
-    ['all', 'کل فصل جاری'],
+    ['30d', '۳۰ روز اخیر'],
+    ['90d', '۹۰ روز اخیر'],
+    ['season_2026_27', 'فصل جاری ۲۰۲۶-۲۷'],
+    ['all', 'کل ۵ فصل'],
   ];
 
   const pendingGamesCount = summary?.pending_games ?? summary?.pending_days ?? 0;
@@ -677,8 +696,21 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
               )}
             </div>
 
-            {/* Quick Save Into Discovery 1 / Discovery 2 / + New Formula / Clear or Delete Slot */}
+            {/* Quick Save Into Base 1 (Locked Reference) / Discovery 1 / Discovery 2 / + New Formula / Clear or Delete Slot */}
             <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                id="btn-panel-save-base1"
+                data-testid="btn-panel-save-base1"
+                type="button"
+                disabled={isEnsembleActive || steps.length === 0}
+                onClick={() => setConfirmBase1Open(true)}
+                title={`قفل و ذخیره این زنجیره به عنوان عضو اول توافق مرجع ۳تایی (پایه ۱) در حالت ${timeframe}`}
+                className="h-7 px-2.5 rounded-md border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-950 text-[11px] font-extrabold flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Lock className="h-3 w-3 text-amber-700" />
+                <span>🔒 ذخیره در پایه ۱</span>
+              </button>
+
               <button
                 id="btn-panel-save-disc1"
                 data-testid="btn-panel-save-disc1"
@@ -740,6 +772,48 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
               </button>
             </div>
           </div>
+
+          {!isEnsembleActive && confirmBase1Open && (
+            <div
+              data-testid="confirm-save-base1-dialog"
+              className="rounded-lg border-2 border-amber-400 bg-amber-50/90 p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+            >
+              <div className="space-y-1">
+                <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+                  <Lock className="h-3.5 w-3.5 text-amber-700" />
+                  <span>
+                    تأیید تغییر «🔒 فرمول پایه ۱» مرجع برای حالت {timeframe}
+                  </span>
+                </div>
+                <p className="text-[11px] text-amber-900 leading-relaxed">
+                  آیا مطمئن هستید که می‌خواهید این زنجیره در{' '}
+                  <span dir="ltr" className="font-mono font-bold">
+                    /app/data/priority_chains.json
+                  </span>{' '}
+                  ذخیره شده و به عنوان عضو اول توافق مرجع ۳تایی (<b>پایه ۱ + کشف ۱ + کشف ۲</b>) قفل گردد؟
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="confirm-save-base1-cancel"
+                  onClick={() => setConfirmBase1Open(false)}
+                  className="h-7 px-3 rounded border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700"
+                >
+                  انصراف
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-save-base1-accept"
+                  onClick={handleConfirmSaveIntoBase1}
+                  className="h-7 px-3 rounded bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold flex items-center gap-1 shadow-2xs"
+                >
+                  <Lock className="h-3 w-3" />
+                  <span>تأیید و قفل در پایه ۱</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {!isEnsembleActive && showSaveModal && (
             <div className="flex flex-wrap items-center gap-2 rounded-md bg-white border border-emerald-300 p-2">

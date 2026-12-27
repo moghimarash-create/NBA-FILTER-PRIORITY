@@ -47,7 +47,6 @@ from .nba_analytics import (
     export_analytics_report_xlsx,
 )
 from .nba_arenas_config import list_all_30_teams_audit
-from .nba_astro_builder import sync_nba_season_both_modes
 from .nba_results_updater import NBAResultsUpdater
 from .safe_json import SafeJSONResponse
 from .schema import COLUMNS_94, CORE_3X3_COLUMNS, DRAWER_TITLES, GROUP_TITLES, KEY_GRID_COLUMNS
@@ -501,8 +500,17 @@ class PriceSyncRequest(BaseModel):
     profile_id: Optional[str] = None
 
 
-class NBASeasonSyncRequest(BaseModel):
-    include_preseason: bool = False
+class SheetsConfigRequest(BaseModel):
+    spreadsheet_url: str = ""
+    fullname_tab: Optional[str] = None
+    tricode_tab: Optional[str] = None
+    sync_now: bool = False
+
+
+class SheetsSyncRequest(BaseModel):
+    spreadsheet_url: Optional[str] = None
+    fullname_tab: Optional[str] = None
+    tricode_tab: Optional[str] = None
 
 
 def create_app(data_dir: Optional[Path] = None) -> FastAPI:
@@ -610,11 +618,74 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(
                 status_code=404,
                 detail=(
-                    f"جدول ۹۴ ستونی Parquet برای حالت '{prof['name']}' هنوز ساخته نشده است. "
-                    "لطفاً روی «همگام‌سازی فصل NBA» یا «آپلود اکسل (.xlsx)» کلیک کنید."
+                    f"جدول ۹۴/۱۱۳ ستونی Parquet برای حالت '{prof['name']}' هنوز ساخته نشده است. "
+                    "لطفاً روی «به‌روزرسانی از شیت‌ها» یا «آپلود اکسل (.xlsx)» کلیک کنید."
                 ),
             )
         return prof, pq_path
+
+    def _sync_both_5season_tabs_from_sheets(
+        override_url: Optional[str] = None,
+        override_fn_tab: Optional[str] = None,
+        override_tr_tab: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        cfg = storage.load_sheets_config()
+        if override_url is not None and override_url.strip():
+            cfg = storage.save_sheets_config(
+                spreadsheet_url=override_url.strip(),
+                fullname_tab=override_fn_tab,
+                tricode_tab=override_tr_tab,
+            )
+        sheet_url = str(cfg.get("spreadsheet_url") or "").strip()
+        if not sheet_url:
+            raise ValueError(
+                "آدرس Google Sheet در /app/data/sheets_config.json تنظیم نشده است؛ لطفاً ابتدا لینک شیت ۵ فصله را در پنجره «تنظیمات شیت‌ها» ذخیره کنید."
+            )
+        fn_tab = str(override_fn_tab or cfg.get("fullname_tab") or "NBA_113COL_UPLOADER_FULLNAME").strip()
+        tr_tab = str(override_tr_tab or cfg.get("tricode_tab") or "NBA_113COL_UPLOADER_TRICODE").strip()
+
+        fn_rows, fn_auth = fetch_google_sheet_readonly(
+            spreadsheet_url_or_id=sheet_url,
+            sheet_tab=fn_tab,
+        )
+        tr_rows, tr_auth = fetch_google_sheet_readonly(
+            spreadsheet_url_or_id=sheet_url,
+            sheet_tab=tr_tab,
+        )
+
+        fn_pq = storage.parquet_path(FULLNAME_PROFILE_ID)
+        tr_pq = storage.parquet_path(TRICODE_PROFILE_ID)
+        fn_summary = rows_to_parquet(fn_rows, fn_pq, source_label=f"gsheet:{fn_auth}:{fn_tab}")
+        tr_summary = rows_to_parquet(tr_rows, tr_pq, source_label=f"gsheet:{tr_auth}:{tr_tab}")
+
+        storage.update_profile_sync_meta(FULLNAME_PROFILE_ID, f"gsheet:{fn_auth}")
+        storage.update_profile_sync_meta(TRICODE_PROFILE_ID, f"gsheet:{tr_auth}")
+        updated_cfg = storage.update_sheets_sync_meta(f"gsheet:{fn_auth}")
+
+        engine.invalidate(FULLNAME_PROFILE_ID)
+        engine.invalidate(TRICODE_PROFILE_ID)
+        smart_engine.invalidate(FULLNAME_PROFILE_ID)
+        smart_engine.invalidate(TRICODE_PROFILE_ID)
+
+        fn_audit = engine.get_dataset_audit(FULLNAME_PROFILE_ID, fn_pq)
+        tr_audit = engine.get_dataset_audit(TRICODE_PROFILE_ID, tr_pq)
+        msg = (
+            f"همگام‌سازی ۵ فصله از Google Sheets با موفقیت انجام شد: "
+            f"TRICODE ({tr_summary['total_rows']} مسابقه = {tr_summary['settled_rows']} پایان‌یافته + {tr_summary['pending_rows']} PENDING) | "
+            f"FULL_NAME ({fn_summary['total_rows']} مسابقه = {fn_summary['settled_rows']} پایان‌یافته + {fn_summary['pending_rows']} PENDING)."
+        )
+        return {
+            "ok": True,
+            "synced": True,
+            "message": msg,
+            "auth_mode": fn_auth,
+            "fullname_summary": fn_summary,
+            "tricode_summary": tr_summary,
+            "fullname_audit": fn_audit,
+            "tricode_audit": tr_audit,
+            "sheets_config": updated_cfg,
+            "profiles_state": storage.load_profiles_state(),
+        }
 
     # ---- App Password Auth Lock Endpoints ----
     @app.get("/api/auth/status")
@@ -712,6 +783,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/health")
     def api_health() -> Dict[str, Any]:
         state = storage.load_profiles_state()
+        sheets_cfg = storage.load_sheets_config()
         active_id = state["active_profile_id"]
         fn_pq = storage.parquet_path(FULLNAME_PROFILE_ID)
         tr_pq = storage.parquet_path(TRICODE_PROFILE_ID)
@@ -730,13 +802,19 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "kalshi_enabled": KALSHI_ENABLED,
             "gematria_modes": list(GEMATRIA_MODES),
             "version": __version__,
-            "architecture": "100% Database-Driven · Multi-Game Single-Game Funnel · Zero Kalshi",
+            "architecture": "100% Database-Driven · Multi-Game 5-Season 113-Col Funnel · Zero Kalshi",
             "duckdb_version": duckdb.__version__,
             "data_dir": str(storage.data_dir),
             "active_profile_id": active_id,
             "fullname_has_parquet": fn_pq.exists(),
             "tricode_has_parquet": tr_pq.exists(),
             "has_service_account_env": bool(os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()),
+            "sheets_configured": bool(sheets_cfg.get("spreadsheet_url")),
+            "sheets_tabs": {
+                "fullname_tab": sheets_cfg.get("fullname_tab"),
+                "tricode_tab": sheets_cfg.get("tricode_tab"),
+                "last_synced_at": sheets_cfg.get("last_synced_at"),
+            },
             "dataset": audit,
             "price_sync": results_updater.get_status(),
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -776,31 +854,57 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "audit": audit,
         }
 
-    # ---- Automatic 94-Column NBA Season Builder (`FULL_NAME` + `TRICODE` from `cdn.nba.com`) ----
-    @app.post("/api/nba/sync-season")
-    def api_nba_sync_season(
-        payload: Optional[NBASeasonSyncRequest] = Body(default=None),
-    ) -> Dict[str, Any]:
-        inc_pre = bool(payload.include_preseason) if payload is not None else False
-        try:
-            res = sync_nba_season_both_modes(
-                storage=storage,
-                engine=engine,
-                smart_engine=smart_engine,
-                include_preseason=inc_pre,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"خطا در ساخت ۹۴ ستون فصل NBA از فید رسمی: {exc}")
+    # ---- 5-Season 113-Column Google Sheets Config (`/app/data/sheets_config.json`) & Dual-Tab Atomic Sync ----
+    @app.get("/api/sheets/config")
+    def api_get_sheets_config() -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "sheets_config": storage.load_sheets_config(),
+            "has_service_account_env": bool(os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()),
+        }
 
-        fn_pq = storage.parquet_path(FULLNAME_PROFILE_ID)
-        tr_pq = storage.parquet_path(TRICODE_PROFILE_ID)
-        fn_audit = engine.get_dataset_audit(FULLNAME_PROFILE_ID, fn_pq) if fn_pq.exists() else None
-        tr_audit = engine.get_dataset_audit(TRICODE_PROFILE_ID, tr_pq) if tr_pq.exists() else None
+    @app.post("/api/sheets/config")
+    def api_save_sheets_config(payload: SheetsConfigRequest) -> Dict[str, Any]:
+        try:
+            cfg = storage.save_sheets_config(
+                spreadsheet_url=payload.spreadsheet_url,
+                fullname_tab=payload.fullname_tab,
+                tricode_tab=payload.tricode_tab,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        sync_bundle = None
+        if payload.sync_now and str(cfg.get("spreadsheet_url") or "").strip():
+            try:
+                sync_bundle = _sync_both_5season_tabs_from_sheets()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
+        return {
+            "ok": True,
+            "sheets_config": storage.load_sheets_config(),
+            "profiles_state": storage.load_profiles_state(),
+            "sync_result": sync_bundle,
+            "has_service_account_env": bool(os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()),
+        }
+
+    @app.post("/api/sheets/sync")
+    def api_sync_sheets(
+        payload: Optional[SheetsSyncRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        try:
+            res = _sync_both_5season_tabs_from_sheets(
+                override_url=payload.spreadsheet_url if payload else None,
+                override_fn_tab=payload.fullname_tab if payload else None,
+                override_tr_tab=payload.tricode_tab if payload else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         return {
             **res,
-            "fullname_audit": fn_audit,
-            "tricode_audit": tr_audit,
-            "profiles_state": storage.load_profiles_state(),
             "price_sync": results_updater.get_status(),
         }
 
@@ -875,7 +979,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "columns": [c.to_dict() for c in COLUMNS_94],
         }
 
-    # ---- Profiles & Read-Only Google Sheet Sync / 94-Col XLSX & CSV Upload ----
+    # ---- Profiles & Read-Only Google Sheet Sync / 94 & 113-Col XLSX & CSV Upload ----
     @app.get("/api/profiles")
     def api_list_profiles(timeframe: Optional[str] = Query(default=None)) -> Dict[str, Any]:
         state = storage.load_profiles_state()
@@ -901,6 +1005,12 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 gid=payload.gid,
                 gematria_mode=payload.gematria_mode,
             )
+            if prof["id"] in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID) and payload.spreadsheet_url.strip():
+                storage.save_sheets_config(
+                    spreadsheet_url=payload.spreadsheet_url.strip(),
+                    fullname_tab=payload.sheet_tab if prof["id"] == FULLNAME_PROFILE_ID else None,
+                    tricode_tab=payload.sheet_tab if prof["id"] == TRICODE_PROFILE_ID else None,
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -908,16 +1018,20 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         sync_error = None
         if payload.auto_sync and str(prof.get("spreadsheet_url") or "").strip():
             try:
-                raw_rows, auth_mode = fetch_google_sheet_readonly(
-                    spreadsheet_url_or_id=prof["spreadsheet_url"],
-                    sheet_tab=prof["sheet_tab"],
-                    gid=prof.get("gid"),
-                )
-                pq_path = storage.parquet_path(prof["id"])
-                sync_result = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
-                storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
-                engine.invalidate(prof["id"])
-                smart_engine.invalidate(prof["id"])
+                if prof["id"] in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID):
+                    dual = _sync_both_5season_tabs_from_sheets()
+                    sync_result = dual["tricode_summary"] if prof["id"] == TRICODE_PROFILE_ID else dual["fullname_summary"]
+                else:
+                    raw_rows, auth_mode = fetch_google_sheet_readonly(
+                        spreadsheet_url_or_id=prof["spreadsheet_url"],
+                        sheet_tab=prof["sheet_tab"],
+                        gid=prof.get("gid"),
+                    )
+                    pq_path = storage.parquet_path(prof["id"])
+                    sync_result = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
+                    storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
+                    engine.invalidate(prof["id"])
+                    smart_engine.invalidate(prof["id"])
             except Exception as exc:
                 sync_error = str(exc)
 
@@ -957,10 +1071,27 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
+        if prof["id"] in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID):
+            try:
+                dual = _sync_both_5season_tabs_from_sheets()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            is_tri = prof["id"] == TRICODE_PROFILE_ID
+            return {
+                "ok": True,
+                "message": dual["message"],
+                "summary": dual["tricode_summary"] if is_tri else dual["fullname_summary"],
+                "audit": dual["tricode_audit"] if is_tri else dual["fullname_audit"],
+                "fullname_audit": dual["fullname_audit"],
+                "tricode_audit": dual["tricode_audit"],
+                "sheets_config": dual["sheets_config"],
+                "profile": storage.get_profile(prof["id"]),
+            }
+
         if not str(prof.get("spreadsheet_url") or "").strip():
             raise HTTPException(
                 status_code=400,
-                detail="آدرس Google Sheet تنظیم نشده است؛ از دکمه «همگام‌سازی فصل NBA» یا «آپلود اکسل ۹۴ ستونی» استفاده کنید.",
+                detail="آدرس Google Sheet تنظیم نشده است؛ از پنجره «تنظیمات شیت‌ها» یا «آپلود اکسل ۹۴/۱۱۳ ستونی» استفاده کنید.",
             )
 
         try:

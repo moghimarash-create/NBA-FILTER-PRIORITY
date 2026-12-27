@@ -44,7 +44,7 @@ PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
     "SUNDAY": "یکشنبه (Sun)",
 }
 
-PRIORITY_CHAINS_SCHEMA_VERSION = 6
+PRIORITY_CHAINS_SCHEMA_VERSION = 7
 
 # Locked Built-in Single-Game Priority Chains for FULL_NAME Gematria Mode (min_samples = 5)
 DEFAULT_FULLNAME_PRIORITY_CHAINS: List[Dict[str, Any]] = [
@@ -53,21 +53,22 @@ DEFAULT_FULLNAME_PRIORITY_CHAINS: List[Dict[str, Any]] = [
         "timeframe": "FULL_NAME",
         "gematria_mode": "FULL_NAME",
         "locked_builtin": True,
+        "is_base1_slot": True,
         "is_discovery_slot": False,
         "is_empty": False,
         "slot_type": "builtin",
-        "name": "فرمول پایه ۱ · مرجع نام کامل (DAY ← Fast5_Yang ← Air_Score ← Opposite_Weight ← Opposite_Count ← Earth_Count)",
+        "name": "فرمول پایه ۱ · تقابل تیم‌ها و افق استادیوم (DAY ← BCD_Phase ← Spread_Regime ← Ruler_Sync ← Channel_B_Score ← Channel_C_Score)",
         "method_badge": "NBA-FULLNAME-BASE1",
         "order_mode": "priority",
         "min_samples": 5,
         "max_cap": None,
         "steps": [
             {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
-            {"col_key": "Fast5_Yang", "mode": "range", "tolerance": 2.8724, "enabled": True},
-            {"col_key": "Air_Score", "mode": "range", "tolerance": 1.2312, "enabled": True},
-            {"col_key": "Opposite_Weight", "mode": "range", "tolerance": 5.44, "enabled": True},
-            {"col_key": "Opposite_Count", "mode": "range", "tolerance": 2.0, "enabled": True},
-            {"col_key": "Earth_Count", "mode": "range", "tolerance": 1.0, "enabled": True},
+            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Spread_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 10.5, "enabled": True},
+            {"col_key": "Channel_C_Score", "mode": "range", "tolerance": 10.5, "enabled": True},
         ],
     },
     {
@@ -177,10 +178,11 @@ DEFAULT_TRICODE_PRIORITY_CHAINS: List[Dict[str, Any]] = [
         "timeframe": "TRICODE",
         "gematria_mode": "TRICODE",
         "locked_builtin": True,
+        "is_base1_slot": True,
         "is_discovery_slot": False,
         "is_empty": False,
         "slot_type": "builtin",
-        "name": "فرمول پایه ۱ · مرجع کد ۳حرفی (DAY ← Fast5_Yang ← Air_Score ← Opposite_Weight ← Opposite_Count ← Earth_Count)",
+        "name": "فرمول پایه ۱ · تقابل تیم‌ها و افق استادیوم (DAY ← BCD_Phase ← Spread_Regime ← Ruler_Sync ← Channel_B_Score ← Channel_C_Score)",
         "method_badge": "NBA-TRICODE-BASE1",
         "order_mode": "priority",
         "min_samples": 5,
@@ -559,6 +561,60 @@ def build_discovery_slot_title(
             return clean
         return f"{prefix_lbl} · {clean}"
     return f"{prefix_lbl} · {chain_preview}"
+
+
+BASE1_SLOT_SPECS: Dict[str, Tuple[str, str, str]] = {
+    "FULL_NAME": ("nba-fullname-base-1", "🔒 فرمول پایه ۱", "NBA-FULLNAME-BASE1"),
+    "TRICODE": ("nba-tricode-base-1", "🔒 فرمول پایه ۱", "NBA-TRICODE-BASE1"),
+}
+ALL_BASE1_SLOT_IDS: Dict[str, Tuple[str, str, str]] = {
+    slot_id: (mode_key, prefix_lbl, badge_code)
+    for mode_key, (slot_id, prefix_lbl, badge_code) in BASE1_SLOT_SPECS.items()
+}
+
+
+def resolve_base1_slot_for_mode(raw_id: Optional[str], timeframe: Optional[str]) -> Optional[str]:
+    """Resolve Base 1 slot aliases (`base_1`, `fullname_base_1`, `tricode_base_1`, `nba-fullname-base-1`, etc.) to active mode."""
+    cid = str(raw_id or "").strip().lower()
+    if not cid:
+        return None
+    if cid in ALL_BASE1_SLOT_IDS:
+        return cid
+    mode = _clean_mode(timeframe)
+    if cid in ("base_1", "base1", "nba_base_1", "nba-base-1", "fullname_base_1", "tricode_base_1", "daily_base_1", "weekly_base_1"):
+        return "nba-tricode-base-1" if mode == "TRICODE" else "nba-fullname-base-1"
+    return None
+
+
+def build_base1_slot_title(
+    slot_id: str,
+    steps: Sequence[Dict[str, Any]],
+    custom_suffix: Optional[str] = None,
+) -> str:
+    _, prefix_lbl, _ = ALL_BASE1_SLOT_IDS[slot_id]
+    enabled_cols = [
+        str(s.get("col_key") or "").replace("ELE-", "")
+        for s in steps
+        if s.get("col_key") and s.get("enabled", True)
+    ]
+    if not enabled_cols:
+        enabled_cols = [str(s.get("col_key") or "").replace("ELE-", "") for s in steps if s.get("col_key")]
+    chain_preview = " ← ".join(enabled_cols[:5])
+    if len(enabled_cols) > 5:
+        chain_preview += "…"
+    if custom_suffix and custom_suffix.strip():
+        clean = custom_suffix.strip()
+        if clean.startswith(prefix_lbl) or clean.startswith("فرمول پایه ۱"):
+            return clean
+        return f"{prefix_lbl} · {clean}"
+    return f"{prefix_lbl} · مرجع قفل‌شده ({chain_preview})"
+
+
+def resolve_current_nba_season_start(last_settled_date_iso: str) -> str:
+    """Return ISO start date (`YYYY-10-01`) of the current NBA season based on `last_settled_date_iso`."""
+    dt = datetime.date.fromisoformat(last_settled_date_iso)
+    season_start_year = dt.year if dt.month >= 10 else dt.year - 1
+    return f"{season_start_year:04d}-10-01"
 
 
 def get_column_family_info(spec: ColumnSpec) -> Tuple[str, str]:
@@ -1359,9 +1415,10 @@ class SmartNarrowingEngine:
 
         if group == "base3":
             for idx_b in range(min(3, len(base_list))):
+                b_obj = by_id.get(base_list[idx_b]["id"]) or base_list[idx_b]
                 compiled.append(
                     self._compile_member_chain(
-                        base_list[idx_b],
+                        b_obj,
                         f"builtin_{idx_b + 1}",
                         f"پایه {persian_nums[idx_b]}",
                         mode,
@@ -1369,16 +1426,18 @@ class SmartNarrowingEngine:
                 )
         elif group == "base5":
             for idx_b in range(min(5, len(base_list))):
+                b_obj = by_id.get(base_list[idx_b]["id"]) or base_list[idx_b]
                 compiled.append(
                     self._compile_member_chain(
-                        base_list[idx_b],
+                        b_obj,
                         f"builtin_{idx_b + 1}",
                         f"پایه {persian_nums[idx_b]}",
                         mode,
                     )
                 )
         else:
-            compiled.append(self._compile_member_chain(base_list[0], "builtin_1", "پایه ۱", mode))
+            b1_obj = by_id.get(base_list[0]["id"]) or base_list[0]
+            compiled.append(self._compile_member_chain(b1_obj, "builtin_1", "پایه ۱", mode))
             disc1_id = "tricode_discovery_1" if mode == "TRICODE" else "fullname_discovery_1"
             disc2_id = "tricode_discovery_2" if mode == "TRICODE" else "fullname_discovery_2"
             for slot_type, short_lbl, sid in (
@@ -1712,17 +1771,17 @@ class SmartNarrowingEngine:
         t_date, resolved_gid, t_pos = idx_ds.resolve_target_pos(target_date, target_game_id)
         preview_pool_mask = idx_ds.walk_forward_pool_mask(t_date, include_today=bool(include_self))
 
-        win_keys = ("14d", "30d", "60d", "season")
+        win_keys = ("30d", "90d", "season_2026_27", "all")
         win_labels = (
-            "۱۴ روز اخیر",
             "۳۰ روز اخیر",
-            "۶۰ روز اخیر",
-            "کل فصل جاری",
+            "۹۰ روز اخیر",
+            "فصل جاری ۲۰۲۶-۲۷",
+            "کل ۵ فصل",
         )
         last_dt = datetime.date.fromisoformat(idx_ds.settled_dates[-1])
-        d_14 = (last_dt - datetime.timedelta(days=14)).isoformat()
         d_30 = (last_dt - datetime.timedelta(days=30)).isoformat()
-        d_60 = (last_dt - datetime.timedelta(days=60)).isoformat()
+        d_90 = (last_dt - datetime.timedelta(days=90)).isoformat()
+        d_season = resolve_current_nba_season_start(idx_ds.settled_dates[-1])
 
         # First settled index that has at least 1 prior settled date (< Game_Date_ET)
         first_valid_sb = 0
@@ -1731,9 +1790,9 @@ class SmartNarrowingEngine:
         if first_valid_sb >= idx_ds.num_settled:
             first_valid_sb = max(0, idx_ds.num_settled - 1)
 
-        start_w1 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_14))
-        start_w2 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_30))
-        start_w3 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_60))
+        start_w1 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_30))
+        start_w2 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_90))
+        start_w3 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_season))
         start_w4 = first_valid_sb
 
         eval_s_bits = list(range(start_w4, idx_ds.num_settled))
@@ -3209,23 +3268,38 @@ class SmartNarrowingEngine:
             return {"timeframe": tf, "gematria_mode": tf, "weeks": [], "monthly_breakdown": [], "summary": {}, "query_ms": 0.0}
 
         first_settled_dt = idx_ds.settled_dates[0] if idx_ds.settled_dates else ""
+        second_dt = (
+            next((d for d in idx_ds.settled_dates if d > first_settled_dt), first_settled_dt)
+            if first_settled_dt
+            else ""
+        )
         last_settled_date = idx_ds.settled_dates[-1] if idx_ds.settled_dates else idx_ds.dates[-1]
         last_dt = datetime.date.fromisoformat(last_settled_date)
+        w_norm = str(window or "season_2026_27").strip().lower()
 
         if start_date and start_date.strip():
             start_monday = start_date.strip()
-        elif window == "all":
+        elif w_norm in ("all", "5seasons", "all_5_seasons"):
             # Start after Opening Night so every evaluated game has prior settled games (< Game_Date_ET)
-            second_dt = next((d for d in idx_ds.settled_dates if d > first_settled_dt), first_settled_dt)
             start_monday = second_dt
+        elif w_norm in ("season_2026_27", "season", "current_season", "2026-27", "2026_27"):
+            season_start = resolve_current_nba_season_start(last_settled_date)
+            start_monday = max(second_dt, season_start) if second_dt else season_start
         else:
-            days_back_map = {"14d": 14, "1m": 31, "3m": 92, "6m": 183, "1y": 365, "2y": 730}
-            days_back = days_back_map.get(window, 31)
+            days_back_map = {
+                "14d": 14,
+                "30d": 30,
+                "1m": 30,
+                "60d": 60,
+                "90d": 90,
+                "3m": 90,
+                "6m": 183,
+                "1y": 365,
+                "2y": 730,
+            }
+            days_back = days_back_map.get(w_norm, 30)
             raw_start = (last_dt - datetime.timedelta(days=days_back)).isoformat()
-            start_monday, _ = _iso_week_monday(raw_start)
-            if first_settled_dt and start_monday <= first_settled_dt:
-                second_dt = next((d for d in idx_ds.settled_dates if d > first_settled_dt), first_settled_dt)
-                start_monday = second_dt
+            start_monday = max(second_dt, raw_start) if second_dt else raw_start
 
         end_iso = (end_date or "").strip()
         norm_ens_id = resolve_ensemble_id_for_mode(ensemble_id, tf) if ensemble_id else None
@@ -3649,17 +3723,17 @@ class SmartNarrowingEngine:
         if idx_ds.num_settled < 10:
             raise ValueError("تعداد بازی‌های تسویه‌شده برای بهینه‌سازی Walk-Forward کافی نیست (حداقل ۱۰ بازی لازم است).")
 
-        win_keys = ("14d", "30d", "60d", "season")
+        win_keys = ("30d", "90d", "season_2026_27", "all")
         win_labels = (
-            "برد ۱۴ روز اخیر",
             "برد ۳۰ روز اخیر",
-            "برد ۶۰ روز اخیر",
-            "برد کل فصل",
+            "برد ۹۰ روز اخیر",
+            "برد فصل ۲۰۲۶-۲۷",
+            "برد کل ۵ فصل",
         )
         last_dt = datetime.date.fromisoformat(idx_ds.settled_dates[-1])
-        d_14 = (last_dt - datetime.timedelta(days=14)).isoformat()
         d_30 = (last_dt - datetime.timedelta(days=30)).isoformat()
-        d_60 = (last_dt - datetime.timedelta(days=60)).isoformat()
+        d_90 = (last_dt - datetime.timedelta(days=90)).isoformat()
+        d_season = resolve_current_nba_season_start(idx_ds.settled_dates[-1])
 
         # Start strictly after the first settled date so every evaluated game has prior settled games (< Game_Date_ET)
         first_valid_sb = 0
@@ -3668,9 +3742,9 @@ class SmartNarrowingEngine:
         if first_valid_sb >= idx_ds.num_settled:
             first_valid_sb = 1
 
-        start_w1 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_14))
-        start_w2 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_30))
-        start_w3 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_60))
+        start_w1 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_30))
+        start_w2 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_90))
+        start_w3 = max(first_valid_sb, bisect.bisect_left(idx_ds.settled_dates, d_season))
         start_w4 = first_valid_sb
 
         eval_s_bits = list(range(start_w4, idx_ds.num_settled))
@@ -3745,67 +3819,93 @@ class SmartNarrowingEngine:
             prev_pools: List[int],
             prev_skipped: List[Tuple[int, ...]],
             ci: int,
-        ) -> Tuple[float, float, float, float, float, float, float, List[int], List[Tuple[int, ...]]]:
+            prev_preds: Optional[List[int]] = None,
+            prev_confs: Optional[List[float]] = None,
+        ) -> Tuple[float, float, float, float, float, float, float, List[int], List[Tuple[int, ...]], List[int], List[float]]:
             c_tmasks = candidates[ci][5]
             new_pools: List[int] = [0] * n_eval
             new_skipped: List[Tuple[int, ...]] = prev_skipped.copy()
+            new_preds: List[int] = [0] * n_eval
+            new_confs: List[float] = [50.0] * n_eval
 
             w1 = w2 = w3 = w4 = 0
             pnl_w4 = 0.0
             conf_sum_w4 = 0.0
             hits_eval = [0] * n_eval
 
+            up_m = up_mask_global
+            smin = safe_min
+            act_arr = actual_is_up_eval
+            pchg_arr = pchg_eval
+            ow1 = off_w1
+            ow2 = off_w2
+            ow3 = off_w3
+            has_parent = prev_preds is not None and prev_confs is not None
+
             for k_i in range(n_eval):
                 p_cur = prev_pools[k_i]
                 sk_cur = prev_skipped[k_i]
                 tm = c_tmasks[k_i]
+                unchanged = False
                 if tm:
                     nxt = p_cur & tm
-                    if nxt.bit_count() >= safe_min:
+                    if nxt == p_cur and has_parent:
+                        unchanged = True
+                    elif nxt.bit_count() >= smin:
                         p_cur = nxt
                     else:
                         sk_cur = sk_cur + (tm,)
                         new_skipped[k_i] = sk_cur
+                elif has_parent:
+                    unchanged = True
                 new_pools[k_i] = p_cur
 
-                tot_c = p_cur.bit_count()
-                up_c = (p_cur & up_mask_global).bit_count()
-                dn_c = tot_c - up_c
-                if up_c > dn_c:
-                    pred = 1
-                elif dn_c > up_c:
-                    pred = 0
+                if unchanged and prev_preds is not None and prev_confs is not None:
+                    pred = prev_preds[k_i]
+                    conf_k = prev_confs[k_i]
                 else:
-                    pred = -1
-                    for sm in sk_cur:
-                        sub_m = p_cur & sm
-                        sn = sub_m.bit_count()
-                        if sn >= 1:
-                            su = (sub_m & up_mask_global).bit_count()
-                            sd = sn - su
-                            if su != sd:
-                                pred = 1 if su > sd else 0
-                                break
-                    if pred == -1:
-                        msb = p_cur.bit_length() - 1
-                        pred = ((up_mask_global >> msb) & 1) if msb >= 0 else 1
+                    tot_c = p_cur.bit_count()
+                    up_c = (p_cur & up_m).bit_count()
+                    dn_c = tot_c - up_c
+                    if up_c > dn_c:
+                        pred = 1
+                    elif dn_c > up_c:
+                        pred = 0
+                    else:
+                        pred = -1
+                        for sm in sk_cur:
+                            sub_m = p_cur & sm
+                            sn = sub_m.bit_count()
+                            if sn >= 1:
+                                su = (sub_m & up_m).bit_count()
+                                sd = sn - su
+                                if su != sd:
+                                    pred = 1 if su > sd else 0
+                                    break
+                        if pred == -1:
+                            msb = p_cur.bit_length() - 1
+                            pred = ((up_m >> msb) & 1) if msb >= 0 else 1
+                    conf_k = (max(up_c, dn_c) / tot_c * 100.0) if tot_c > 0 else 50.0
 
-                ok = 1 if pred == actual_is_up_eval[k_i] else 0
+                new_preds[k_i] = pred
+                new_confs[k_i] = conf_k
+
+                ok = 1 if pred == act_arr[k_i] else 0
                 hits_eval[k_i] = ok
                 w4 += ok
-                chg = pchg_eval[k_i]
+                chg = pchg_arr[k_i]
                 pnl_w4 += chg if pred == 1 else -chg
-                conf_sum_w4 += (max(up_c, dn_c) / tot_c * 100.0) if tot_c > 0 else 50.0
-                if k_i >= off_w3:
+                conf_sum_w4 += conf_k
+                if k_i >= ow3:
                     w3 += ok
-                    if k_i >= off_w2:
+                    if k_i >= ow2:
                         w2 += ok
-                        if k_i >= off_w1:
+                        if k_i >= ow1:
                             w1 += ok
 
-            n1 = max(1, n_eval - off_w1)
-            n2 = max(1, n_eval - off_w2)
-            n3 = max(1, n_eval - off_w3)
+            n1 = max(1, n_eval - ow1)
+            n2 = max(1, n_eval - ow2)
+            n3 = max(1, n_eval - ow3)
             n4 = max(1, n_eval)
 
             a1 = w1 / n1 * 100.0
@@ -3821,16 +3921,18 @@ class SmartNarrowingEngine:
             wk_bonus = (w80 / total_groups_w1) * 4.0
             conf_bonus = (avg_conf - 50.0) * 0.04
 
-            if target_window in ("14d", "1m"):
-                blend = a1 * 0.60 + a2 * 0.20 + a4 * 0.20 + wk_bonus
-            elif target_window in ("30d", "3m"):
-                blend = a2 * 0.55 + a1 * 0.20 + a4 * 0.25 + conf_bonus
-            elif target_window in ("season", "1y"):
+            if target_window in ("14d", "30d", "1m"):
+                blend = a1 * 0.55 + a2 * 0.20 + a4 * 0.25 + wk_bonus
+            elif target_window in ("90d", "3m"):
+                blend = a2 * 0.55 + a3 * 0.20 + a4 * 0.25 + conf_bonus
+            elif target_window in ("season_2026_27", "current_season"):
+                blend = a3 * 0.55 + a4 * 0.30 + a2 * 0.15 + conf_bonus
+            elif target_window in ("all", "5seasons", "season", "1y"):
                 blend = a4 * 0.65 + a3 * 0.20 + a2 * 0.15 + conf_bonus
             else:
-                blend = a1 * 0.25 + a2 * 0.25 + a3 * 0.25 + a4 * 0.25 + wk_bonus + conf_bonus
+                blend = a1 * 0.20 + a2 * 0.20 + a3 * 0.25 + a4 * 0.35 + wk_bonus + conf_bonus
 
-            return blend, a1, a2, a3, a4, pnl_w4, avg_conf, new_pools, new_skipped
+            return blend, a1, a2, a3, a4, pnl_w4, avg_conf, new_pools, new_skipped, new_preds, new_confs
 
         # STRICT ZERO-LEAKAGE INITIAL POOLS: strictly `< Game_Date_ET` (never `(1 << sb) - 1` which leaks same-night games!)
         init_pools = [
@@ -3838,18 +3940,20 @@ class SmartNarrowingEngine:
             for sb in eval_s_bits
         ]
         init_skipped: List[Tuple[int, ...]] = [() for _ in range(n_eval)]
+        init_preds: Optional[List[int]] = None
+        init_confs: Optional[List[float]] = None
         initial_chain: List[int] = []
         if require_day_first:
             day_ci = next((i for i, c in enumerate(candidates) if c[0] == "DAY"), None)
             if day_ci is not None:
                 initial_chain = [day_ci]
-                _, _, _, _, _, _, _, init_pools, init_skipped = _extend_and_score(
+                _, _, _, _, _, _, _, init_pools, init_skipped, init_preds, init_confs = _extend_and_score(
                     init_pools, init_skipped, day_ci
                 )
 
-        beam: List[Tuple[List[int], float, List[int], List[Tuple[int, ...]]]] = [
-            (initial_chain, 0.0, init_pools, init_skipped)
-        ]
+        beam: List[
+            Tuple[List[int], float, List[int], List[Tuple[int, ...]], Optional[List[int]], Optional[List[float]]]
+        ] = [(initial_chain, 0.0, init_pools, init_skipped, init_preds, init_confs)]
         harvested: List[Tuple[float, float, float, float, float, float, float, List[int]]] = []
 
         start_d = len(initial_chain) + 1
@@ -3866,9 +3970,11 @@ class SmartNarrowingEngine:
                     List[int],
                     List[int],
                     List[Tuple[int, ...]],
+                    List[int],
+                    List[float],
                 ]
             ] = []
-            for ch, _, b_pools, b_skipped in beam:
+            for ch, _, b_pools, b_skipped, b_preds, b_confs in beam:
                 used_cols = {candidates[ci][0] for ci in ch}
                 if "DAY" in used_cols or "Weekday" in used_cols or "Day_Ruler" in used_cols:
                     used_cols |= {"DAY", "Weekday", "Day_Ruler"}
@@ -3876,10 +3982,10 @@ class SmartNarrowingEngine:
                     if candidates[ci][0] in used_cols:
                         continue
                     c_ch = ch + [ci]
-                    sc, a1, a2, a3, a4, pnl4, aconf, n_pools, n_skipped = _extend_and_score(
-                        b_pools, b_skipped, ci
+                    sc, a1, a2, a3, a4, pnl4, aconf, n_pools, n_skipped, n_preds, n_confs = _extend_and_score(
+                        b_pools, b_skipped, ci, b_preds, b_confs
                     )
-                    nxt_all.append((sc, a1, a2, a3, a4, pnl4, aconf, c_ch, n_pools, n_skipped))
+                    nxt_all.append((sc, a1, a2, a3, a4, pnl4, aconf, c_ch, n_pools, n_skipped, n_preds, n_confs))
             if not nxt_all:
                 break
 
@@ -3896,7 +4002,9 @@ class SmartNarrowingEngine:
                         if len(seen_fam_d) >= 5:
                             break
 
-            next_beam: List[Tuple[List[int], float, List[int], List[Tuple[int, ...]]]] = []
+            next_beam: List[
+                Tuple[List[int], float, List[int], List[Tuple[int, ...]], Optional[List[int]], Optional[List[float]]]
+            ] = []
             seen_beam_sigs: set[Tuple[int, ...]] = set()
             fam_counts: Dict[str, int] = {}
             for x in nxt_all[:4]:
@@ -3904,7 +4012,7 @@ class SmartNarrowingEngine:
                 seen_beam_sigs.add(sig_b)
                 _, f_key = _lead_col_and_family(x[7])
                 fam_counts[f_key] = fam_counts.get(f_key, 0) + 1
-                next_beam.append((x[7], x[0], x[8], x[9]))
+                next_beam.append((x[7], x[0], x[8], x[9], x[10], x[11]))
 
             for x in nxt_all:
                 if len(next_beam) >= 8:
@@ -3916,7 +4024,7 @@ class SmartNarrowingEngine:
                 if fam_counts.get(f_key, 0) < 1:
                     seen_beam_sigs.add(sig_b)
                     fam_counts[f_key] = fam_counts.get(f_key, 0) + 1
-                    next_beam.append((x[7], x[0], x[8], x[9]))
+                    next_beam.append((x[7], x[0], x[8], x[9], x[10], x[11]))
 
             beam = next_beam
 
@@ -4102,14 +4210,16 @@ class SmartNarrowingEngine:
                 c_item["w3_win_rate"],
                 c_item["w4_win_rate"],
             )
-            if target_window in ("14d", "1m"):
+            if target_window in ("14d", "30d", "1m"):
                 prim = round(r1, 4)
-            elif target_window in ("30d", "3m"):
+            elif target_window in ("90d", "3m"):
                 prim = round(r2, 4)
-            elif target_window in ("season", "1y"):
+            elif target_window in ("season_2026_27", "current_season"):
+                prim = round(r3, 4)
+            elif target_window in ("all", "5seasons", "season", "1y"):
                 prim = round(r4, 4)
             else:
-                prim = round(r1 * 0.25 + r2 * 0.25 + r3 * 0.25 + r4 * 0.25, 4)
+                prim = round(r1 * 0.20 + r2 * 0.20 + r3 * 0.25 + r4 * 0.35, 4)
             return (
                 -prim,
                 -round(r4, 4),

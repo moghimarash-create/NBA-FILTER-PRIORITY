@@ -61,19 +61,19 @@ def fetch_google_sheet_readonly(
     spreadsheet_url_or_id: str,
     sheet_tab: str,
     gid: Optional[str] = None,
-    timeout_sec: float = 45.0,
+    timeout_sec: float = 90.0,
 ) -> Tuple[List[List[str]], str]:
-    """Strictly Read-Only fetch of a Google Sheet tab as 2D list of FORMATTED_STRING values."""
+    """Strictly Read-Only fetch of a Google Sheet tab as 2D list of FORMATTED_STRING values (up to 130 cols A..DZ)."""
     spreadsheet_id, resolved_gid = parse_spreadsheet_id_and_gid(spreadsheet_url_or_id, gid)
     tab_name = (sheet_tab or "").strip()
     if not tab_name:
         raise ValueError("نام تب شیت (Sheet Tab Name) الزامی است.")
 
     errors: List[str] = []
-    encoded_range = urllib.parse.quote(f"'{tab_name}'!A1:CZ", safe="")
+    encoded_range = urllib.parse.quote(f"'{tab_name}'!A1:DZ", safe="")
     sheets_api_url = (
         f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/"
-        f"{encoded_range}?valueRenderOption=FORMATTED_STRING"
+        f"{encoded_range}?valueRenderOption=FORMATTED_VALUE"
     )
 
     sa_env = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
@@ -148,8 +148,8 @@ def fetch_google_sheet_readonly(
                 errors.append(f"Public CSV fallback error: {exc}")
 
     hint = (
-        "شیت منبع خصوصی (Private) است و متغیر محیطی GOOGLE_SERVICE_ACCOUNT_JSON تنظیم نشده است. "
-        "می‌توانید فایل .xlsx استاندارد ۹۴ ستونی را مستقیماً بارگذاری کنید یا همگام‌سازی فصل NBA را اجرا نمایید."
+        "شیت منبع خصوصی (Private) است و متغیر محیطی GOOGLE_SERVICE_ACCOUNT_JSON تنظیم نشده است یا دسترسی به شیت ندارد. "
+        "می‌توانید سرویس‌اکانت را تنظیم کرده و «به‌روزرسانی از شیت‌ها» را بزنید یا فایل .xlsx استاندارد ۹۴/۱۱۳ ستونی را مستقیماً بارگذاری نمایید."
     )
     detail = " | ".join(errors) if errors else "No credentials"
     raise RuntimeError(f"{hint} ({detail})")
@@ -211,7 +211,7 @@ def parse_xlsx_bytes(file_bytes: bytes, preferred_sheet: Optional[str] = None) -
     for row in ws.iter_rows(values_only=False):
         str_row = [
             _format_openpyxl_cell(cell.value, idx, getattr(cell, "number_format", None))
-            for idx, cell in enumerate(row[:115])
+            for idx, cell in enumerate(row[:130])
         ]
         if not any(c.strip() for c in str_row):
             continue
@@ -232,7 +232,7 @@ def _infer_uploaded_game_meta(
     seen_game_ids: set[str],
 ) -> Dict[str, Any]:
     """
-    Build deterministic per-game metadata for uploaded 94-col XLSX/CSV rows so multiple games
+    Build deterministic per-game metadata for uploaded 94/113-col XLSX/CSV/Google-Sheet rows so multiple games
     on the same date NEVER overwrite each other (`game_id` is strictly unique per row).
     """
     def _extra(col_alias: str) -> str:
@@ -241,36 +241,39 @@ def _infer_uploaded_game_meta(
             return str(raw_full_row[idx] or "").strip()
         return ""
 
-    raw_gid = _extra("GAME_ID") or _extra("GAMEID")
+    raw_gid = (_extra("GAME_ID") or _extra("GAMEID")).lstrip("'")
+    if raw_gid.isdigit() and len(raw_gid) in (8, 9):
+        raw_gid = raw_gid.zfill(10)
     away_tri = (_extra("AWAY_TRICODE") or _extra("AWAY") or "").upper()
     home_tri = (_extra("HOME_TRICODE") or _extra("HOME") or "").upper()
 
-    # Check if composite YYYY-MM-DD_AWAY_HOME or AWAY @ HOME is present in extra cols or col B / col W / col CJ
-    for candidate_txt in (
-        raw_gid,
-        _extra("MATCHUP"),
-        padded_94[1],
-        padded_94[22],
-        padded_94[87],
-        padded_94[93],
-    ):
-        if not candidate_txt:
-            continue
-        m_comp = _COMPOSITE_GAME_ID_RE.match(candidate_txt.strip())
-        if m_comp:
-            if not away_tri:
-                away_tri = m_comp.group(2).upper()
-            if not home_tri:
-                home_tri = m_comp.group(3).upper()
-            if not raw_gid:
-                raw_gid = f"{m_comp.group(1)}_{away_tri}_{home_tri}"
-            break
-        m_mu = _MATCHUP_RE.search(candidate_txt.strip())
-        if m_mu and m_mu.group(1).upper() in NBA_TEAMS_BY_TRICODE and m_mu.group(2).upper() in NBA_TEAMS_BY_TRICODE:
-            if not away_tri:
-                away_tri = m_mu.group(1).upper()
-            if not home_tri:
-                home_tri = m_mu.group(2).upper()
+    # Only fall back to regex scanning when explicit 113-col metadata (GAME_ID + AWAY_TRICODE + HOME_TRICODE) is incomplete
+    if not (raw_gid and away_tri in NBA_TEAMS_BY_TRICODE and home_tri in NBA_TEAMS_BY_TRICODE):
+        for candidate_txt in (
+            raw_gid,
+            _extra("MATCHUP"),
+            padded_94[1],
+            padded_94[22],
+            padded_94[87],
+            padded_94[93],
+        ):
+            if not candidate_txt:
+                continue
+            m_comp = _COMPOSITE_GAME_ID_RE.match(candidate_txt.strip())
+            if m_comp:
+                if not away_tri:
+                    away_tri = m_comp.group(2).upper()
+                if not home_tri:
+                    home_tri = m_comp.group(3).upper()
+                if not raw_gid:
+                    raw_gid = f"{m_comp.group(1)}_{away_tri}_{home_tri}"
+                break
+            m_mu = _MATCHUP_RE.search(candidate_txt.strip())
+            if m_mu and m_mu.group(1).upper() in NBA_TEAMS_BY_TRICODE and m_mu.group(2).upper() in NBA_TEAMS_BY_TRICODE:
+                if not away_tri:
+                    away_tri = m_mu.group(1).upper()
+                if not home_tri:
+                    home_tri = m_mu.group(2).upper()
 
     if not raw_gid:
         if away_tri in NBA_TEAMS_BY_TRICODE and home_tri in NBA_TEAMS_BY_TRICODE and norm_date:
@@ -287,6 +290,8 @@ def _infer_uploaded_game_meta(
         dup_idx += 1
     seen_game_ids.add(raw_gid)
 
+    is_neutral_flag = _extra("IS_NEUTRAL").strip().upper() in ("TRUE", "1", "YES")
+
     if home_tri in NBA_TEAMS_BY_TRICODE and away_tri in NBA_TEAMS_BY_TRICODE:
         h_spec = resolve_nba_team(home_tri)
         a_spec = resolve_nba_team(away_tri)
@@ -300,14 +305,14 @@ def _infer_uploaded_game_meta(
             "home_tricode": h_spec.tricode,
             "away_full_name": a_spec.full_name,
             "home_full_name": h_spec.full_name,
-            "matchup": f"{a_spec.tricode} @ {h_spec.tricode}",
+            "matchup": _extra("MATCHUP") or f"{a_spec.tricode} @ {h_spec.tricode}",
             "arena_name": _extra("ARENA_NAME") or venue.arena_name,
             "arena_city": _extra("ARENA_CITY") or venue.arena_city,
             "arena_state": _extra("ARENA_STATE") or venue.arena_state,
             "arena_tz": _extra("ARENA_TZ") or venue.tz,
             "arena_lat": float(_extra("ARENA_LAT") or venue.lat),
             "arena_lon": float(_extra("ARENA_LON") or venue.lon),
-            "is_neutral": _extra("IS_NEUTRAL").upper() == "TRUE",
+            "is_neutral": is_neutral_flag,
             "start_time_utc": _extra("START_TIME_UTC") or (f"{norm_date}T23:00:00Z" if norm_date else ""),
             "start_time_local": _extra("START_TIME_LOCAL") or "",
             "start_time_et": _extra("START_TIME_ET") or "",
@@ -330,14 +335,14 @@ def _infer_uploaded_game_meta(
         "home_tricode": home_tri,
         "away_full_name": away_tri,
         "home_full_name": home_tri,
-        "matchup": f"{away_tri} @ {home_tri}" if (away_tri and home_tri) else f"Game #{seq_on_day}",
+        "matchup": _extra("MATCHUP") or (f"{away_tri} @ {home_tri}" if (away_tri and home_tri) else f"Game #{seq_on_day}"),
         "arena_name": _extra("ARENA_NAME") or "",
         "arena_city": _extra("ARENA_CITY") or "",
         "arena_state": _extra("ARENA_STATE") or "",
         "arena_tz": _extra("ARENA_TZ") or "America/New_York",
         "arena_lat": float(_extra("ARENA_LAT")) if _extra("ARENA_LAT") else 0.0,
         "arena_lon": float(_extra("ARENA_LON")) if _extra("ARENA_LON") else 0.0,
-        "is_neutral": False,
+        "is_neutral": is_neutral_flag,
         "start_time_utc": _extra("START_TIME_UTC") or "",
         "start_time_local": _extra("START_TIME_LOCAL") or "",
         "start_time_et": _extra("START_TIME_ET") or "",

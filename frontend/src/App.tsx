@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Database, FolderUp, Sparkles, X } from 'lucide-react';
+import { FolderUp, RefreshCw, Sparkles, X } from 'lucide-react';
 import { api } from './api';
 import { AutoRunTab } from './components/AutoRunTab';
 import { CollapsibleProvider } from './components/CollapsibleBox';
@@ -24,6 +24,7 @@ import {
   ManualFilterInput,
   PriceSyncStatus,
   PriorityChain,
+  SheetsConfig,
   WeeklyScheduleResponse,
 } from './types';
 
@@ -35,11 +36,11 @@ interface WorkingChainDraft {
 
 export const LOCKED_NBA_BASE1_STEPS: ChainStep[] = [
   { col_key: 'DAY', mode: 'exact', tolerance: 0, enabled: true },
-  { col_key: 'Fast5_Yang', mode: 'range', tolerance: 2.8724, enabled: true },
-  { col_key: 'Air_Score', mode: 'range', tolerance: 1.2312, enabled: true },
-  { col_key: 'Opposite_Weight', mode: 'range', tolerance: 5.44, enabled: true },
-  { col_key: 'Opposite_Count', mode: 'range', tolerance: 2, enabled: true },
-  { col_key: 'Earth_Count', mode: 'range', tolerance: 1, enabled: true },
+  { col_key: 'BCD_Phase', mode: 'exact', tolerance: 0, enabled: true },
+  { col_key: 'Spread_Regime', mode: 'exact', tolerance: 0, enabled: true },
+  { col_key: 'Ruler_Sync', mode: 'exact', tolerance: 0, enabled: true },
+  { col_key: 'Channel_B_Score', mode: 'range', tolerance: 10.5, enabled: true },
+  { col_key: 'Channel_C_Score', mode: 'range', tolerance: 10.5, enabled: true },
 ];
 
 export const App: React.FC = () => {
@@ -49,6 +50,7 @@ export const App: React.FC = () => {
   const [allColumns, setAllColumns] = useState<ColumnSchemaItem[]>([]);
 
   const [profiles, setProfiles] = useState<DatasetProfile[]>([]);
+  const [sheetsConfig, setSheetsConfig] = useState<SheetsConfig | null>(null);
   const [activeProfileId, setActiveProfileId] = useState<string>('nba_fullname');
   const [audit, setAudit] = useState<DatasetAudit | null>(null);
   const [fullnameAudit, setFullnameAudit] = useState<DatasetAudit | null>(null);
@@ -90,13 +92,12 @@ export const App: React.FC = () => {
   const [minSamples, setMinSamples] = useState<number>(5);
   const [autoData, setAutoData] = useState<AutoRunResponse | null>(null);
 
-  const [weeklyWindow, setWeeklyWindow] = useState<string>('all');
+  const [weeklyWindow, setWeeklyWindow] = useState<string>('season_2026_27');
   const [includePending52, setIncludePending52] = useState<boolean>(true);
   const [weeklyData, setWeeklyData] = useState<WeeklyScheduleResponse | null>(null);
 
-  // Sync / Season Build / Upload / Settings / Auth Lock & NBA CDN Results Sync states
+  // Dual-Tab 5-Season Google Sheets Sync / Upload / Settings / Auth Lock & NBA CDN Results Sync states
   const [isSyncing, setIsSyncing] = useState(false);
-  const [isSyncingSeason, setIsSyncingSeason] = useState(false);
   const [isSyncingPrices, setIsSyncingPrices] = useState(false);
   const [priceSyncStatus, setPriceSyncStatus] = useState<PriceSyncStatus | null>(null);
   const [isUploading, setIsUploading] = useState(false);
@@ -230,6 +231,7 @@ export const App: React.FC = () => {
       }
       setAllColumns(schemaRes.columns);
       setProfiles(profRes.profiles);
+      setSheetsConfig(profRes.sheets_config || null);
       setHasServiceAccountEnv(profRes.has_service_account_env);
 
       const fnAudit = fnAudRes?.audit || profRes.active_audit || null;
@@ -483,11 +485,18 @@ export const App: React.FC = () => {
     );
   }, [autoData, activeChain?.is_ensemble, extraCols, notify]);
 
-  const handleSyncNBASeason = async () => {
-    setIsSyncingSeason(true);
-    try {
-      const res = await api.syncNBASeason(false);
+  const applySheetsSyncPayload = useCallback(
+    async (res: {
+      message?: string;
+      price_sync?: PriceSyncStatus;
+      sheets_config?: SheetsConfig;
+      profiles_state?: { profiles: DatasetProfile[]; sheets_config?: SheetsConfig };
+      fullname_audit?: DatasetAudit | null;
+      tricode_audit?: DatasetAudit | null;
+    }) => {
       if (res.price_sync) setPriceSyncStatus(res.price_sync);
+      if (res.sheets_config) setSheetsConfig(res.sheets_config);
+      else if (res.profiles_state?.sheets_config) setSheetsConfig(res.profiles_state.sheets_config);
       if (res.profiles_state?.profiles) setProfiles(res.profiles_state.profiles);
       if (res.fullname_audit) setFullnameAudit(res.fullname_audit);
       if (res.tricode_audit) setTricodeAudit(res.tricode_audit);
@@ -510,28 +519,45 @@ export const App: React.FC = () => {
         TRICODE: trCh.column_defaults || {},
       });
       setChains(timeframe === 'TRICODE' ? trCh.chains : fnCh.chains);
-      notify(res.message);
+      if (res.message) notify(res.message);
+    },
+    [timeframe, targetDate, resolveFirstGameForDate, notify]
+  );
+
+  const handleSyncSheets = async () => {
+    setIsSyncing(true);
+    try {
+      const res = await api.syncSheets();
+      await applySheetsSyncPayload(res);
     } catch (err: unknown) {
-      notify(
-        err instanceof Error ? err.message : 'خطا در ساخت خودکار ۹۴ ستون فصل NBA از cdn.nba.com',
-        true
-      );
+      notify(err instanceof Error ? err.message : 'خطا در به‌روزرسانی ۵ فصله از شیت‌ها', true);
     } finally {
-      setIsSyncingSeason(false);
+      setIsSyncing(false);
     }
   };
 
-  const handleSync = async () => {
-    setIsSyncing(true);
+  const handleSaveSheetsConfig = async (payload: {
+    spreadsheet_url: string;
+    fullname_tab: string;
+    tricode_tab: string;
+    sync_now: boolean;
+  }) => {
+    setIsSyncing(Boolean(payload.sync_now));
     try {
-      const res = await api.syncDataset(activeProfileId);
-      setAudit(res.audit);
-      if (timeframe === 'TRICODE') setTricodeAudit(res.audit);
-      else setFullnameAudit(res.audit);
-      setProfiles((prev) => prev.map((p) => (p.id === res.profile.id ? res.profile : p)));
-      notify(res.message);
+      const res = await api.saveSheetsConfig(payload);
+      setSheetsConfig(res.sheets_config);
+      if (res.profiles_state?.profiles) {
+        setProfiles(res.profiles_state.profiles);
+      }
+      setHasServiceAccountEnv(res.has_service_account_env);
+      if (res.sync_result) {
+        await applySheetsSyncPayload(res.sync_result);
+      } else {
+        notify('تنظیمات گوگل‌شیت ۵ فصله در /app/data/sheets_config.json ذخیره شد.');
+      }
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'خطا در به‌روزرسانی از شیت‌ها', true);
+      notify(err instanceof Error ? err.message : 'خطا در ذخیره یا همگام‌سازی شیت‌ها', true);
+      throw err;
     } finally {
       setIsSyncing(false);
     }
@@ -747,10 +773,9 @@ export const App: React.FC = () => {
             setPage(1);
             setIncludeToday((v) => !v);
           }}
-          onSyncSeason={handleSyncNBASeason}
-          isSyncingSeason={isSyncingSeason}
-          onSync={handleSync}
+          onSync={handleSyncSheets}
           isSyncing={isSyncing}
+          sheetsConfig={sheetsConfig}
           onSyncPrices={handleSyncPrices}
           isSyncingPrices={isSyncingPrices}
           priceSyncStatus={priceSyncStatus}
@@ -777,39 +802,42 @@ export const App: React.FC = () => {
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-orange-400/20 border border-orange-300/50 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-200">
                     <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-                    <span>NBA Basketball · فاز ۱ تحقیقاتی (بدون کالشی)</span>
+                    <span>NBA Basketball · فاز ۱ تحقیقاتی ۵ فصله (بدون کالشی)</span>
                   </span>
                   <span dir="ltr" className="font-mono text-[11px] text-slate-300">
-                    FULL_NAME vs TRICODE · 94-Col Swiss Ephemeris · 30 Host Stadiums
+                    FULL_NAME vs TRICODE · 113-Col 5-Season Workbench · 30 Host Stadiums
                   </span>
                 </div>
                 <h2 className="text-sm sm:text-base font-extrabold text-white">
-                  دیتابیس ۹۴ ستونی بسکتبال NBA آماده ساخت خودکار فصل یا آپلود اکسل است
+                  دیتابیس ۵ فصله بسکتبال NBA آماده «به‌روزرسانی از شیت‌ها» یا آپلود مستقیم اکسل است
                 </h2>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  می‌توانید با یک کلیک کل برنامه و نتایج رسمی فصل جاری NBA را از فید رسمی{' '}
+                  با کلیک روی «به‌روزرسانی از شیت‌ها» هر دو تب ۱۱۳ ستونی ۵ فصله{' '}
+                  <b className="font-mono text-indigo-300">NBA_113COL_UPLOADER_TRICODE</b> و{' '}
+                  <b className="font-mono text-orange-300">NBA_113COL_UPLOADER_FULLNAME</b> به شکل اتمیک در{' '}
                   <span dir="ltr" className="font-mono text-amber-300">
-                    cdn.nba.com
+                    /app/data
                   </span>{' '}
-                  بخوانید تا هر ۹۴ ستون نجومی، افق استادیوم میزبان و جمتریا برای هر دو جدول{' '}
-                  <b className="font-mono text-orange-300">FULL_NAME</b> و{' '}
-                  <b className="font-mono text-indigo-300">TRICODE</b> ساخته شود، یا فایل اکسل ۹۴ ستونی خود را بارگذاری کنید.
+                  بارگذاری می‌شوند؛ یا می‌توانید فایل اکسل ۹۴/۱۱۳ ستونی (.xlsx / .csv) را مستقیماً آپلود کنید.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
-                  id="btn-empty-sync-nba-season"
-                  data-testid="btn-empty-sync-nba-season"
+                  id="btn-empty-sync-sheets"
+                  data-testid="btn-empty-sync-sheets"
                   type="button"
-                  onClick={handleSyncNBASeason}
-                  disabled={isSyncingSeason}
-                  className="h-10 px-4 rounded-lg bg-gradient-to-r from-orange-400 to-amber-300 hover:from-orange-300 hover:to-amber-200 text-slate-950 text-xs font-extrabold flex items-center gap-2 shadow transition disabled:opacity-50"
+                  onClick={() => {
+                    if (sheetsConfig?.spreadsheet_url) handleSyncSheets();
+                    else setSettingsOpen(true);
+                  }}
+                  disabled={isSyncing}
+                  className="h-10 px-4 rounded-lg bg-gradient-to-r from-sky-400 to-emerald-300 hover:from-sky-300 hover:to-emerald-200 text-slate-950 text-xs font-extrabold flex items-center gap-2 shadow transition disabled:opacity-50"
                 >
-                  <Database className={`h-4 w-4 ${isSyncingSeason ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
                   <span>
-                    {isSyncingSeason
-                      ? 'در حال ساخت ۹۴ ستون فصل NBA...'
-                      : '🏀 ساخت خودکار ۹۴ ستون فصل جاری NBA'}
+                    {isSyncing
+                      ? 'در حال دریافت دیتاست ۵ فصله از شیت‌ها...'
+                      : 'به‌روزرسانی از شیت‌ها (۵ فصل ۱۱۳ ستونی)'}
                   </span>
                 </button>
 
@@ -831,7 +859,7 @@ export const App: React.FC = () => {
                   className="h-10 px-4 rounded-lg border border-slate-600 bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center gap-2 transition disabled:opacity-50"
                 >
                   <FolderUp className="h-4 w-4 text-amber-300" />
-                  <span>{isUploading ? 'در حال پردازش...' : 'آپلود اکسل ۹۴ ستونی (.xlsx)'}</span>
+                  <span>{isUploading ? 'در حال پردازش...' : 'آپلود اکسل ۹۴/۱۱۳ ستونی (.xlsx)'}</span>
                 </button>
               </div>
             </section>
@@ -979,6 +1007,9 @@ export const App: React.FC = () => {
           profiles={profiles}
           activeProfileId={activeProfileId}
           hasServiceAccountEnv={hasServiceAccountEnv}
+          sheetsConfig={sheetsConfig}
+          isSyncingSheets={isSyncing}
+          onSaveSheetsConfig={handleSaveSheetsConfig}
           onSwitchProfile={async (id) => {
             const res = await api.activateProfile(id);
             const chosen = res.profiles.find((p) => p.id === res.active_profile_id);

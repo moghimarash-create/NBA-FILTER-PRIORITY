@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   GitMerge,
   Layers,
+  Lock,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -83,6 +84,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   const [diversifyFamilies, setDiversifyFamilies] = useState<boolean>(true);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [results, setResults] = useState<OptimizedChainCandidate[]>([]);
+  const [pendingBase1Cand, setPendingBase1Cand] = useState<OptimizedChainCandidate | null>(null);
   const [metaInfo, setMetaInfo] = useState<{
     ms: number;
     candidates: number;
@@ -96,12 +98,20 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   useEffect(() => {
     setResults([]);
     setMetaInfo(null);
+    setPendingBase1Cand(null);
     setMinSamples(activeChain?.min_samples ?? 5);
     setTargetWindow('composite');
   }, [timeframe, activeChain?.min_samples]);
 
+  const base1Id = isTricode ? 'nba-tricode-base-1' : 'nba-fullname-base-1';
   const disc1Id = isTricode ? 'tricode_discovery_1' : 'fullname_discovery_1';
   const disc2Id = isTricode ? 'tricode_discovery_2' : 'fullname_discovery_2';
+
+  const base1Sig = useMemo(() => {
+    const ch = chains.find((c) => c.id === base1Id);
+    if (!ch || ch.is_empty) return '';
+    return stepsSignature(ch.steps);
+  }, [chains, base1Id]);
 
   const disc1Sig = useMemo(() => {
     const ch = chains.find((c) => c.id === disc1Id);
@@ -139,7 +149,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
 
   useEffect(() => {
     refreshEnsembleLeaderboard();
-  }, [refreshEnsembleLeaderboard, disc1Sig, disc2Sig]);
+  }, [refreshEnsembleLeaderboard, base1Sig, disc1Sig, disc2Sig]);
 
   const sortedEnsembles = useMemo<EnsembleLeaderboardItem[]>(() => {
     const arr = [...(ensembleBoard?.ensembles || [])];
@@ -207,6 +217,22 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
     }
   };
 
+  const handleConfirmSaveToBase1 = async () => {
+    if (!pendingBase1Cand) return;
+    const cand = pendingBase1Cand;
+    await onSaveChain({
+      chain_id: base1Id,
+      method_badge: isTricode ? 'NBA-TRICODE-BASE1' : 'NBA-FULLNAME-BASE1',
+      order_mode: 'priority',
+      min_samples: minSamples,
+      steps: cand.steps,
+    });
+    setPendingBase1Cand(null);
+    onNotify(
+      `فرمول #${cand.rank} در «🔒 فرمول پایه ۱» (${timeframe}) ذخیره و به عنوان عضو اول توافق مرجع ۳تایی قفل شد.`
+    );
+  };
+
   const handleSaveToDiscoverySlot = async (cand: OptimizedChainCandidate, slotNum: 1 | 2) => {
     const slotId = isTricode ? `tricode_discovery_${slotNum}` : `fullname_discovery_${slotNum}`;
     await onSaveChain({
@@ -216,7 +242,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
       min_samples: minSamples,
       steps: cand.steps,
     });
-    onNotify(`فرمول #${cand.rank} در اسلات «🧪 فرمول کشف ${slotNum}» (${timeframe}) ذخیره و فعال شد.`);
+    onNotify(`فرمول #${cand.rank} در اسلات «🧪 فرمول کشف ${slotNum}» (${timeframe}) ذخیره شد.`);
   };
 
   const handleAddAsNewCustomFormula = async (cand: OptimizedChainCandidate) => {
@@ -229,10 +255,10 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   };
 
   const boardLabels = ensembleBoard?.window_labels || metaInfo?.windowLabels || [];
-  const hdrW1 = boardLabels[0] || '۱۴ روز اخیر';
-  const hdrW2 = boardLabels[1] || '۳۰ روز اخیر';
-  const hdrW3 = boardLabels[2] || '۶۰ روز اخیر';
-  const hdrW4 = boardLabels[3] || 'کل فصل جاری';
+  const hdrW1 = boardLabels[0] || '۳۰ روز اخیر';
+  const hdrW2 = boardLabels[1] || '۹۰ روز اخیر';
+  const hdrW3 = boardLabels[2] || 'فصل جاری ۲۰۲۶-۲۷';
+  const hdrW4 = boardLabels[3] || 'کل ۵ فصل';
 
   const ensembleSummaryPills = useMemo(() => {
     if (!sortedEnsembles.length) {
@@ -526,11 +552,12 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
               className="bg-transparent font-bold text-slate-800 focus:outline-none"
             >
               <option value="composite">
-                ترکیبی چندبازه ضد-Overfit (۱۴ روز + ۳۰ روز + ۶۰ روز + کل فصل) ★ پیشنهادی
+                ترکیبی چندبازه ۵ فصله ضد-Overfit (۳۰ روز + ۹۰ روز + فصل ۲۰۲۶-۲۷ + کل ۵ فصل) ★ پیشنهادی
               </option>
-              <option value="14d">حداکثر نرخ برد ۱۴ روز اخیر</option>
               <option value="30d">پایداری ۳۰ روز اخیر</option>
-              <option value="season">پایداری کل فصل جاری</option>
+              <option value="90d">پایداری ۹۰ روز اخیر</option>
+              <option value="season_2026_27">حداکثر نرخ برد فصل جاری ۲۰۲۶-۲۷</option>
+              <option value="all">حداکثر پایداری کل ۵ فصل</option>
             </select>
           </div>
 
@@ -557,17 +584,69 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
             <Zap className="h-3.5 w-3.5" />
             <span>
               {isRunning
-                ? 'در حال جستجوی Walk-Forward روی ۹۴ ستون...'
+                ? 'در حال جستجوی Walk-Forward روی ۵ فصل (۹۴ ستون)...'
                 : `اجرای کشف بهترین اولویت ۹۴ ستون (${timeframe})`}
             </span>
           </button>
         </div>
       </CollapsibleBox>
 
+      {/* Confirmation Modal for Locking a Discovered Formula into Base 1 */}
+      {pendingBase1Cand && (
+        <div
+          dir="rtl"
+          data-testid="optimizer-confirm-base1-dialog"
+          className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg rounded-xl bg-white border-2 border-amber-400 shadow-xl p-5 space-y-3.5 text-slate-900">
+            <div className="flex items-center gap-2 text-sm font-extrabold text-amber-950">
+              <Lock className="h-4 w-4 text-amber-700" />
+              <span>
+                تأیید تغییر «🔒 فرمول پایه ۱» مرجع در حالت {timeframe}
+              </span>
+            </div>
+            <p className="text-xs text-slate-700 leading-relaxed">
+              آیا مطمئن هستید که می‌خواهید کاندید رتبه{' '}
+              <b className="font-mono">#{pendingBase1Cand.rank}</b> به عنوان عضو اول توافق مرجع ۳تایی
+              (<b>پایه ۱ + کشف ۱ + کشف ۲</b>) در{' '}
+              <span dir="ltr" className="font-mono font-bold text-amber-900">
+                /app/data/priority_chains.json
+              </span>{' '}
+              جایگزین و قفل شود؟
+            </p>
+            <div
+              dir="ltr"
+              className="rounded-lg bg-amber-50 border border-amber-300 px-3 py-2 font-mono text-[11px] font-bold text-amber-950 text-right"
+            >
+              {pendingBase1Cand.chain_title}
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="optimizer-confirm-base1-cancel"
+                onClick={() => setPendingBase1Cand(null)}
+                className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                data-testid="optimizer-confirm-base1-accept"
+                onClick={handleConfirmSaveToBase1}
+                className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-2xs"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>تأیید و قفل در پایه ۱</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Box 2: Discovered Priority Chains Table */}
       <CollapsibleBox
         storageKey="tab4_optimizer_results"
-        title={`۲. جدول زنجیره‌های اولویت کشف‌شده برای حالت ${timeframe} و ذخیره تک‌کلیکی در اسلات‌های کشف ۱ و کشف ۲`}
+        title={`۲. جدول زنجیره‌های اولویت کشف‌شده برای حالت ${timeframe} و ذخیره تک‌کلیکی در اسلات‌های پایه ۱، کشف ۱ و کشف ۲`}
         icon={<Layers className="h-4 w-4 text-indigo-700" />}
         summaryPills={resultsSummaryPills}
         bodyClassName="p-3.5 border-t border-slate-200/80 space-y-2.5"
@@ -576,7 +655,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
           <div className="py-6 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
             <Sparkles className="h-5 w-5 text-amber-500" />
             <span>
-              روی دکمه «اجرای کشف بهترین اولویت ۹۴ ستون ({timeframe})» کلیک کنید تا بهترین زنجیره‌های بدون نشت داده استخراج شوند و بتوانید آن‌ها را در اسلات‌های مستقل <b>کشف ۱</b> و <b>کشف ۲</b> بنشانید.
+              روی دکمه «اجرای کشف بهترین اولویت ۹۴ ستون ({timeframe})» کلیک کنید تا بهترین زنجیره‌های بدون نشت داده روی دیتاست ۵ فصله استخراج شوند و بتوانید آن‌ها را در <b>🔒 پایه ۱</b>، <b>کشف ۱</b> و <b>کشف ۲</b> بنشانید.
             </span>
           </div>
         ) : (
@@ -616,13 +695,14 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
                     <th className="px-2 py-2 text-center whitespace-nowrap">{hdrW4}</th>
                     <th className="px-2 py-2 text-center whitespace-nowrap">خلوص همزادها</th>
                     <th className="px-2.5 py-2 text-center whitespace-nowrap">
-                      ذخیره در اسلات‌های {timeframe} (کشف ۱ / کشف ۲ / جدید)
+                      ذخیره در اسلات‌های {timeframe} (🔒 پایه ۱ / کشف ۱ / کشف ۲ / جدید)
                     </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {visibleResults.map((cand) => {
                     const sig = stepsSignature(cand.steps);
+                    const inBase1 = Boolean(sig && base1Sig === sig);
                     const inDisc1 = Boolean(sig && disc1Sig === sig);
                     const inDisc2 = Boolean(sig && disc2Sig === sig);
                     const famCls =
@@ -650,7 +730,9 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
                         key={cand.rank}
                         data-testid={`optimizer-row-${cand.rank}`}
                         className={
-                          inDisc1 || inDisc2
+                          inBase1
+                            ? 'bg-amber-50/65 hover:bg-amber-50'
+                            : inDisc1 || inDisc2
                             ? 'bg-emerald-50/55 hover:bg-emerald-50'
                             : 'hover:bg-orange-50/35'
                         }
@@ -666,6 +748,12 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
                                 className={`rounded border px-1.5 py-0.2 text-[10px] font-extrabold ${famCls}`}
                               >
                                 {cand.lead_family_label}
+                              </span>
+                            )}
+                            {inBase1 && (
+                              <span className="inline-flex items-center gap-0.5 rounded bg-amber-600 text-white px-1.5 py-0.2 text-[10px] font-extrabold">
+                                <Lock className="h-3 w-3" />
+                                <span>🔒 فعال در پایه ۱</span>
                               </span>
                             )}
                             {inDisc1 && (
@@ -716,6 +804,20 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
 
                         <td className="px-2.5 py-2.5 text-center whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              data-testid={`save-base1-btn-${cand.rank}`}
+                              onClick={() => setPendingBase1Cand(cand)}
+                              className={`px-2 py-1 rounded text-[10px] font-extrabold inline-flex items-center gap-0.5 transition ${
+                                inBase1
+                                  ? 'bg-amber-600 text-white'
+                                  : 'border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-950'
+                              }`}
+                            >
+                              <Lock className="h-3 w-3" />
+                              <span>{inBase1 ? '🔒 پایه ۱' : '🔒 ذخیره در پایه ۱'}</span>
+                            </button>
+
                             <button
                               type="button"
                               data-testid={`save-disc1-btn-${cand.rank}`}

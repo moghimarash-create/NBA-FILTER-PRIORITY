@@ -23,6 +23,7 @@ import {
   GematriaMode,
   PriceSyncStatus,
   PriorityChain,
+  SheetsConfig,
 } from '../types';
 import { useCollapsibleGlobal } from './CollapsibleBox';
 
@@ -33,10 +34,9 @@ interface Props {
   onChangeTab: (tab: ActiveTab) => void;
   includeToday: boolean;
   onToggleIncludeToday: () => void;
-  onSyncSeason: () => void;
-  isSyncingSeason: boolean;
-  onSync?: () => void;
+  onSync: () => void;
   isSyncing?: boolean;
+  sheetsConfig?: SheetsConfig | null;
   onSyncPrices?: () => void;
   isSyncingPrices?: boolean;
   priceSyncStatus?: PriceSyncStatus | null;
@@ -81,10 +81,9 @@ export const HeaderBar: React.FC<Props> = ({
   onChangeTab,
   includeToday,
   onToggleIncludeToday,
-  onSyncSeason,
-  isSyncingSeason,
   onSync,
   isSyncing = false,
+  sheetsConfig = null,
   onSyncPrices,
   isSyncingPrices = false,
   priceSyncStatus = null,
@@ -350,39 +349,33 @@ export const HeaderBar: React.FC<Props> = ({
             </button>
           )}
 
-          {/* Build / Refresh Full 94-Column NBA Season for BOTH FULL_NAME & TRICODE */}
+          {/* Read-Only 5-Season 113-Column Google Sheets Sync (NBA_113COL_UPLOADER_TRICODE & NBA_113COL_UPLOADER_FULLNAME) */}
           <button
-            id="sync-nba-season-btn"
-            data-testid="sync-nba-season-btn"
+            id="sync-sheets-btn"
+            data-testid="sync-sheets-btn"
             type="button"
-            onClick={onSyncSeason}
-            disabled={isSyncingSeason}
-            title="ساخت و بروزرسانی خودکار ۹۴ ستون نجومی و جمتریا از فید رسمی cdn.nba.com برای هر دو جدول FULL_NAME و TRICODE"
-            className="h-8 px-2.5 rounded-md text-xs font-extrabold border border-orange-300 bg-orange-50 text-orange-950 hover:bg-orange-100 flex items-center gap-1.5 transition disabled:opacity-50"
+            onClick={() => {
+              const hasUrl = Boolean(
+                sheetsConfig?.spreadsheet_url || activeProfile?.spreadsheet_url
+              );
+              if (hasUrl) onSync();
+              else onOpenSettings();
+            }}
+            disabled={isSyncing}
+            title={
+              sheetsConfig?.spreadsheet_url || activeProfile?.spreadsheet_url
+                ? `به‌روزرسانی هم‌زمان دیتاست ۵ فصله ۱۱۳ ستونی (${
+                    sheetsConfig?.tricode_tab || 'NBA_113COL_UPLOADER_TRICODE'
+                  } و ${sheetsConfig?.fullname_tab || 'NBA_113COL_UPLOADER_FULLNAME'})`
+                : 'تنظیم لینک گوگل‌شیت ۵ فصله NBA در /app/data/sheets_config.json و به‌روزرسانی از شیت‌ها'
+            }
+            className="h-8 px-2.5 rounded-md text-xs font-extrabold border border-sky-300 bg-sky-50 text-sky-950 hover:bg-sky-100 flex items-center gap-1.5 transition disabled:opacity-50"
           >
-            <Database
-              className={`h-3.5 w-3.5 text-orange-700 ${isSyncingSeason ? 'animate-spin' : ''}`}
+            <RefreshCw
+              className={`h-3.5 w-3.5 text-sky-700 ${isSyncing ? 'animate-spin' : ''}`}
             />
-            <span>
-              {isSyncingSeason ? 'ساخت ۹۴ ستون فصل...' : '🏀 همگام‌سازی فصل NBA'}
-            </span>
+            <span>{isSyncing ? 'به‌روزرسانی شیت‌ها...' : 'به‌روزرسانی از شیت‌ها'}</span>
           </button>
-
-          {/* Optional Read-Only Google Sheets Sync (only if user configured a sheet URL) */}
-          {activeProfile?.spreadsheet_url && onSync && (
-            <button
-              id="sync-sheets-btn"
-              type="button"
-              onClick={onSync}
-              disabled={isSyncing}
-              className="h-8 px-2.5 rounded-md text-xs font-semibold border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 flex items-center gap-1.5 transition disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 text-sky-600 ${isSyncing ? 'animate-spin' : ''}`}
-              />
-              <span>{isSyncing ? 'دریافت شیت...' : 'به‌روزرسانی از شیت'}</span>
-            </button>
-          )}
 
           {/* Direct 94-Col XLSX / CSV Upload */}
           <input

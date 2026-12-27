@@ -892,21 +892,26 @@ export interface PriceSyncResponse {
   audit?: DatasetAudit | null;
 }
 
-export interface NBASeasonSyncResponse {
+export interface SheetsConfig {
+  spreadsheet_url: string;
+  spreadsheet_id: string;
+  fullname_tab: string;
+  tricode_tab: string;
+  auto_sync_sheets: boolean;
+  last_synced_at: string | null;
+  last_sync_source: string | null;
+}
+
+export interface SheetsSyncResponse {
   ok: boolean;
-  season_year: string;
-  total_games: number;
-  settled_games: number;
-  pending_games: number;
-  home_wins_up: number;
-  away_wins_down: number;
-  min_date: string;
-  max_date: string;
   message: string;
+  auth_mode?: string;
   fullname_audit?: DatasetAudit | null;
   tricode_audit?: DatasetAudit | null;
+  sheets_config?: SheetsConfig;
   profiles_state?: {
     active_profile_id: string;
+    sheets_config?: SheetsConfig;
     profiles: DatasetProfile[];
   };
   price_sync?: PriceSyncStatus;

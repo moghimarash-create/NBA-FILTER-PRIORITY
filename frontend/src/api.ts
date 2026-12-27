@@ -12,13 +12,14 @@ import {
   GematriaMode,
   ManualDayResponse,
   ManualFilterInput,
-  NBASeasonSyncResponse,
   NBATeamAuditItem,
   NightlySignalBoardResponse,
   OptimizerResponse,
   PriceSyncResponse,
   PriceSyncStatus,
   PriorityChain,
+  SheetsConfig,
+  SheetsSyncResponse,
   WeeklyScheduleResponse,
 } from './types';
 
@@ -71,6 +72,7 @@ export const api = {
   getProfiles(timeframe?: GematriaMode): Promise<{
     ok: boolean;
     active_profile_id: string;
+    sheets_config?: SheetsConfig;
     profiles: DatasetProfile[];
     active_audit: DatasetAudit | null;
     has_service_account_env: boolean;
@@ -129,10 +131,54 @@ export const api = {
     });
   },
 
+  getSheetsConfig(): Promise<{
+    ok: boolean;
+    sheets_config: SheetsConfig;
+    has_service_account_env: boolean;
+  }> {
+    return requestJson('/api/sheets/config');
+  },
+
+  saveSheetsConfig(payload: {
+    spreadsheet_url: string;
+    fullname_tab?: string;
+    tricode_tab?: string;
+    sync_now?: boolean;
+  }): Promise<{
+    ok: boolean;
+    sheets_config: SheetsConfig;
+    profiles_state: {
+      active_profile_id: string;
+      sheets_config?: SheetsConfig;
+      profiles: DatasetProfile[];
+    };
+    sync_result?: SheetsSyncResponse | null;
+    has_service_account_env: boolean;
+  }> {
+    return requestJson('/api/sheets/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  syncSheets(payload?: {
+    spreadsheet_url?: string;
+    fullname_tab?: string;
+    tricode_tab?: string;
+  }): Promise<SheetsSyncResponse> {
+    return requestJson('/api/sheets/sync', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+
   syncDataset(profile_id: string): Promise<{
     ok: boolean;
     message: string;
     audit: DatasetAudit;
+    fullname_audit?: DatasetAudit | null;
+    tricode_audit?: DatasetAudit | null;
+    sheets_config?: SheetsConfig;
     profile: DatasetProfile;
   }> {
     return requestJson(`/api/datasets/${encodeURIComponent(profile_id)}/sync`, {
@@ -151,13 +197,6 @@ export const api = {
     return requestJson(`/api/datasets/${encodeURIComponent(profile_id)}/upload`, {
       method: 'POST',
       body: fd,
-    });
-  },
-
-  syncNBASeason(include_preseason = false): Promise<NBASeasonSyncResponse> {
-    return requestJson('/api/nba/sync-season', {
-      method: 'POST',
-      body: JSON.stringify({ include_preseason }),
     });
   },
 

@@ -45,6 +45,8 @@ MAX_VALID_PRICE_USD: float = 250.0
 # Clean boot defaults: empty Google Sheet URL and auto_sync_sheets = False
 DEFAULT_GOOGLE_SHEET_URL: str = ""
 DEFAULT_SHEET_TAB: str = ""
+DEFAULT_FULLNAME_SHEET_TAB: str = "NBA_113COL_UPLOADER_FULLNAME"
+DEFAULT_TRICODE_SHEET_TAB: str = "NBA_113COL_UPLOADER_TRICODE"
 AUTO_SYNC_SHEETS_DEFAULT: bool = False
 
 # Official NBA CDN Endpoints

@@ -110,10 +110,10 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
 
   const windowPills = [
     { id: '14d', label: '۱۴ روز اخیر' },
-    { id: '1m', label: '۳۰ روز اخیر' },
-    { id: '3m', label: '۹۰ روز اخیر' },
-    { id: '6m', label: 'نیم‌فصل (۶ ماه)' },
-    { id: 'all', label: 'کل فصل جاری' },
+    { id: '30d', label: '۳۰ روز اخیر' },
+    { id: '90d', label: '۹۰ روز اخیر' },
+    { id: 'season_2026_27', label: 'فصل جاری ۲۰۲۶-۲۷' },
+    { id: 'all', label: 'کل ۵ فصل' },
   ];
 
   const matchesTierFilter = (d: WeeklyDayItem): boolean => {

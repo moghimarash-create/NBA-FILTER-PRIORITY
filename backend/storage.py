@@ -16,10 +16,12 @@ from typing import Any, Dict, List, Optional
 
 from .asset_config import (
     ASSET_CODE,
+    DEFAULT_FULLNAME_SHEET_TAB,
     DEFAULT_GOOGLE_SHEET_URL,
     DEFAULT_PROFILE_ID,
     DEFAULT_PROFILE_NAME,
     DEFAULT_SHEET_TAB,
+    DEFAULT_TRICODE_SHEET_TAB,
     FULLNAME_PROFILE_ID,
     TRICODE_PROFILE_ID,
     TRICODE_PROFILE_NAME,
@@ -58,7 +60,7 @@ DEFAULT_NBA_FULLNAME_PROFILE: Dict[str, Any] = {
     "gematria_mode": "FULL_NAME",
     "spreadsheet_url": DEFAULT_GOOGLE_SHEET_URL,
     "spreadsheet_id": "",
-    "sheet_tab": DEFAULT_SHEET_TAB,
+    "sheet_tab": DEFAULT_FULLNAME_SHEET_TAB,
     "gid": None,
     "auto_sync_sheets": False,
     "is_default": True,
@@ -74,11 +76,21 @@ DEFAULT_NBA_TRICODE_PROFILE: Dict[str, Any] = {
     "gematria_mode": "TRICODE",
     "spreadsheet_url": DEFAULT_GOOGLE_SHEET_URL,
     "spreadsheet_id": "",
-    "sheet_tab": DEFAULT_SHEET_TAB,
+    "sheet_tab": DEFAULT_TRICODE_SHEET_TAB,
     "gid": None,
     "auto_sync_sheets": False,
     "is_default": False,
     "created_at": "2026-12-26T00:00:00+00:00",
+    "last_synced_at": None,
+    "last_sync_source": None,
+}
+
+DEFAULT_SHEETS_CONFIG: Dict[str, Any] = {
+    "spreadsheet_url": DEFAULT_GOOGLE_SHEET_URL,
+    "spreadsheet_id": "",
+    "fullname_tab": DEFAULT_FULLNAME_SHEET_TAB,
+    "tricode_tab": DEFAULT_TRICODE_SHEET_TAB,
+    "auto_sync_sheets": False,
     "last_synced_at": None,
     "last_sync_source": None,
 }
@@ -116,11 +128,12 @@ DEFAULT_SAVED_FORMULAS: List[Dict[str, Any]] = [
 
 
 class StorageManager:
-    """Manages persistent JSON configs and `/app/data/nba_fullname.parquet` & `/app/data/nba_tricode.parquet`."""
+    """Manages persistent JSON configs (`/app/data/sheets_config.json`, `profiles.json`, `priority_chains.json`) and dual Parquet datasets."""
 
     def __init__(self, data_dir: Optional[Path] = None) -> None:
         self.data_dir = data_dir or resolve_data_dir()
         self.datasets_dir = self.data_dir / "datasets"
+        self.sheets_config_file = self.data_dir / "sheets_config.json"
         self.profiles_file = self.data_dir / "profiles.json"
         self.formulas_file = self.data_dir / "saved_formulas.json"
         self.chains_file = self.data_dir / "priority_chains.json"
@@ -145,6 +158,10 @@ class StorageManager:
     def ensure_initialized(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
+
+        # Clean initial boot for /app/data/sheets_config.json: empty spreadsheet_url and auto_sync_sheets = False
+        if not self.sheets_config_file.exists():
+            self._write_json_atomic(self.sheets_config_file, copy.deepcopy(DEFAULT_SHEETS_CONFIG))
 
         # Clean initial boot: empty Google Sheet URL, auto_sync_sheets = False, both FULL_NAME and TRICODE profiles registered
         if not self.profiles_file.exists():
@@ -172,6 +189,13 @@ class StorageManager:
                 if TRICODE_PROFILE_ID not in existing_pids:
                     profs.append(copy.deepcopy(DEFAULT_NBA_TRICODE_PROFILE))
                     changed = True
+                for p in profs:
+                    if p.get("id") == FULLNAME_PROFILE_ID and not str(p.get("sheet_tab") or "").strip():
+                        p["sheet_tab"] = DEFAULT_FULLNAME_SHEET_TAB
+                        changed = True
+                    elif p.get("id") == TRICODE_PROFILE_ID and not str(p.get("sheet_tab") or "").strip():
+                        p["sheet_tab"] = DEFAULT_TRICODE_SHEET_TAB
+                        changed = True
                 if changed:
                     p_state["profiles"] = profs
                     p_state.setdefault("auto_sync_sheets", False)
@@ -261,9 +285,94 @@ class StorageManager:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, target)
 
+    # ---- Persistent 5-Season Google Sheets Config (`/app/data/sheets_config.json`) ----
+    def load_sheets_config(self) -> Dict[str, Any]:
+        self.ensure_initialized()
+        try:
+            with open(self.sheets_config_file, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                raw = {}
+        except Exception:
+            raw = {}
+        url = str(raw.get("spreadsheet_url") or DEFAULT_GOOGLE_SHEET_URL).strip()
+        sp_id = str(raw.get("spreadsheet_id") or "").strip()
+        if url and not sp_id:
+            try:
+                from .ingestion import parse_spreadsheet_id_and_gid
+
+                sp_id, _ = parse_spreadsheet_id_and_gid(url)
+            except Exception:
+                sp_id = ""
+        fn_tab = str(raw.get("fullname_tab") or DEFAULT_FULLNAME_SHEET_TAB).strip() or DEFAULT_FULLNAME_SHEET_TAB
+        tr_tab = str(raw.get("tricode_tab") or DEFAULT_TRICODE_SHEET_TAB).strip() or DEFAULT_TRICODE_SHEET_TAB
+        return {
+            "spreadsheet_url": url,
+            "spreadsheet_id": sp_id,
+            "fullname_tab": fn_tab,
+            "tricode_tab": tr_tab,
+            "auto_sync_sheets": False,
+            "last_synced_at": raw.get("last_synced_at"),
+            "last_sync_source": raw.get("last_sync_source"),
+        }
+
+    def save_sheets_config(
+        self,
+        spreadsheet_url: str,
+        fullname_tab: Optional[str] = None,
+        tricode_tab: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from .ingestion import parse_spreadsheet_id_and_gid
+
+        cur = self.load_sheets_config()
+        clean_url = (spreadsheet_url or "").strip()
+        if clean_url:
+            sp_id, _ = parse_spreadsheet_id_and_gid(clean_url)
+        else:
+            sp_id = ""
+        fn_tab = (fullname_tab or cur.get("fullname_tab") or DEFAULT_FULLNAME_SHEET_TAB).strip() or DEFAULT_FULLNAME_SHEET_TAB
+        tr_tab = (tricode_tab or cur.get("tricode_tab") or DEFAULT_TRICODE_SHEET_TAB).strip() or DEFAULT_TRICODE_SHEET_TAB
+
+        updated_cfg = {
+            "spreadsheet_url": clean_url,
+            "spreadsheet_id": sp_id,
+            "fullname_tab": fn_tab,
+            "tricode_tab": tr_tab,
+            "auto_sync_sheets": False,
+            "last_synced_at": cur.get("last_synced_at"),
+            "last_sync_source": cur.get("last_sync_source"),
+        }
+        self._write_json_atomic(self.sheets_config_file, updated_cfg)
+
+        # Mirror onto core profiles in profiles.json so /api/profiles & /api/datasets/{id}/sync stay synchronized
+        with open(self.profiles_file, "r", encoding="utf-8") as f:
+            p_state = json.load(f)
+        for p in p_state.get("profiles") or []:
+            if p.get("id") == FULLNAME_PROFILE_ID:
+                p["spreadsheet_url"] = clean_url
+                p["spreadsheet_id"] = sp_id
+                p["sheet_tab"] = fn_tab
+                p["auto_sync_sheets"] = False
+            elif p.get("id") == TRICODE_PROFILE_ID:
+                p["spreadsheet_url"] = clean_url
+                p["spreadsheet_id"] = sp_id
+                p["sheet_tab"] = tr_tab
+                p["auto_sync_sheets"] = False
+        self._write_json_atomic(self.profiles_file, p_state)
+        return updated_cfg
+
+    def update_sheets_sync_meta(self, source: str) -> Dict[str, Any]:
+        cfg = self.load_sheets_config()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        cfg["last_synced_at"] = now_iso
+        cfg["last_sync_source"] = source
+        self._write_json_atomic(self.sheets_config_file, cfg)
+        return cfg
+
     # ---- Profiles ----
     def load_profiles_state(self) -> Dict[str, Any]:
         self.ensure_initialized()
+        sheets_cfg = self.load_sheets_config()
         with open(self.profiles_file, "r", encoding="utf-8") as f:
             state = json.load(f)
         profiles = state.get("profiles") or [
@@ -274,6 +383,16 @@ class StorageManager:
         if not any(p["id"] == active_id for p in profiles):
             active_id = profiles[0]["id"]
         for p in profiles:
+            if p["id"] == FULLNAME_PROFILE_ID:
+                if sheets_cfg["spreadsheet_url"]:
+                    p["spreadsheet_url"] = sheets_cfg["spreadsheet_url"]
+                    p["spreadsheet_id"] = sheets_cfg["spreadsheet_id"]
+                p["sheet_tab"] = sheets_cfg["fullname_tab"] or p.get("sheet_tab") or DEFAULT_FULLNAME_SHEET_TAB
+            elif p["id"] == TRICODE_PROFILE_ID:
+                if sheets_cfg["spreadsheet_url"]:
+                    p["spreadsheet_url"] = sheets_cfg["spreadsheet_url"]
+                    p["spreadsheet_id"] = sheets_cfg["spreadsheet_id"]
+                p["sheet_tab"] = sheets_cfg["tricode_tab"] or p.get("sheet_tab") or DEFAULT_TRICODE_SHEET_TAB
             p["has_parquet"] = self.parquet_path(p["id"]).exists()
             p["auto_sync_sheets"] = False
             if not p.get("gematria_mode"):
@@ -281,6 +400,7 @@ class StorageManager:
         return {
             "active_profile_id": active_id,
             "auto_sync_sheets": False,
+            "sheets_config": sheets_cfg,
             "profiles": profiles,
         }
 
@@ -483,17 +603,20 @@ class StorageManager:
     @staticmethod
     def _normalize_and_order_chains(raw_chains: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         from .smart_narrowing import (
+            ALL_BASE1_SLOT_IDS,
             ALL_BUILTIN_CHAIN_IDS,
             ALL_DISCOVERY_SLOT_IDS,
             ALL_ENSEMBLE_CHAIN_IDS,
             DEFAULT_FULLNAME_PRIORITY_CHAINS,
             DEFAULT_TRICODE_PRIORITY_CHAINS,
             DISCOVERY_SLOT_SPECS,
+            build_base1_slot_title,
             build_default_discovery_slot,
             build_discovery_slot_title,
             build_empty_discovery_slot,
         )
 
+        base1_by_id: Dict[str, Dict[str, Any]] = {}
         disc_by_id: Dict[str, Dict[str, Any]] = {}
         custom_fullname: List[Dict[str, Any]] = []
         custom_tricode: List[Dict[str, Any]] = []
@@ -502,7 +625,31 @@ class StorageManager:
         for ch in raw_chains or []:
             c_copy = copy.deepcopy(ch)
             cid = str(c_copy.get("id") or "").strip()
-            if not cid or cid in ALL_BUILTIN_CHAIN_IDS or cid in ALL_ENSEMBLE_CHAIN_IDS or c_copy.get("is_ensemble"):
+            if not cid or cid in ALL_ENSEMBLE_CHAIN_IDS or c_copy.get("is_ensemble"):
+                continue
+            if cid in ALL_BASE1_SLOT_IDS:
+                steps_list = list(c_copy.get("steps") or [])
+                if bool(c_copy.get("is_custom_base1", False)) and len(steps_list) > 0:
+                    mode_key, _, badge_code = ALL_BASE1_SLOT_IDS[cid]
+                    base1_by_id[cid] = {
+                        "id": cid,
+                        "timeframe": mode_key,
+                        "gematria_mode": mode_key,
+                        "locked_builtin": True,
+                        "is_base1_slot": True,
+                        "is_custom_base1": True,
+                        "is_discovery_slot": False,
+                        "is_empty": False,
+                        "slot_type": "builtin",
+                        "name": build_base1_slot_title(cid, steps_list, c_copy.get("name")),
+                        "method_badge": str(c_copy.get("method_badge") or badge_code),
+                        "order_mode": str(c_copy.get("order_mode") or "priority"),
+                        "min_samples": int(c_copy.get("min_samples") or 5),
+                        "max_cap": c_copy.get("max_cap"),
+                        "steps": steps_list,
+                    }
+                continue
+            if cid in ALL_BUILTIN_CHAIN_IDS:
                 continue
             if cid in ALL_DISCOVERY_SLOT_IDS:
                 mode_key, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[cid]
@@ -550,11 +697,15 @@ class StorageManager:
                 custom_fullname.append(c_copy)
 
         fullname_out: List[Dict[str, Any]] = copy.deepcopy(DEFAULT_FULLNAME_PRIORITY_CHAINS)
+        if "nba-fullname-base-1" in base1_by_id:
+            fullname_out[0] = base1_by_id["nba-fullname-base-1"]
         for slot_id, _, _, _ in DISCOVERY_SLOT_SPECS["FULL_NAME"]:
             fullname_out.append(disc_by_id.get(slot_id) or build_default_discovery_slot(slot_id))
         fullname_out.extend(custom_fullname)
 
         tricode_out: List[Dict[str, Any]] = copy.deepcopy(DEFAULT_TRICODE_PRIORITY_CHAINS)
+        if "nba-tricode-base-1" in base1_by_id:
+            tricode_out[0] = base1_by_id["nba-tricode-base-1"]
         for slot_id, _, _, _ in DISCOVERY_SLOT_SPECS["TRICODE"]:
             tricode_out.append(disc_by_id.get(slot_id) or build_default_discovery_slot(slot_id))
         tricode_out.extend(custom_tricode)
@@ -618,6 +769,7 @@ class StorageManager:
         timeframe: str = "FULL_NAME",
     ) -> Dict[str, Any]:
         from .smart_narrowing import (
+            ALL_BASE1_SLOT_IDS,
             ALL_BUILTIN_CHAIN_IDS,
             ALL_DISCOVERY_SLOT_IDS,
             ALL_ENSEMBLE_CHAIN_IDS,
@@ -625,8 +777,10 @@ class StorageManager:
             DEFAULT_TRICODE_PRIORITY_CHAINS,
             ENSEMBLE_SPECS_BY_ID,
             PRIORITY_CHAINS_SCHEMA_VERSION,
+            build_base1_slot_title,
             build_discovery_slot_title,
             build_empty_discovery_slot,
+            resolve_base1_slot_for_mode,
             resolve_discovery_slot_for_mode,
             resolve_ensemble_id_for_mode,
         )
@@ -645,6 +799,10 @@ class StorageManager:
                 disc_alias = resolve_discovery_slot_for_mode(chain_id, g_mode)
                 if disc_alias:
                     chain_id = disc_alias
+                else:
+                    base1_alias = resolve_base1_slot_for_mode(chain_id, g_mode)
+                    if base1_alias:
+                        chain_id = base1_alias
 
         if reset_defaults:
             other_mode_chains = [c for c in all_chains if c.get("timeframe") != g_mode and not c.get("is_ensemble")]
@@ -665,7 +823,11 @@ class StorageManager:
             return self.load_chains_state(timeframe=g_mode)
 
         if delete_chain_id:
-            del_id = resolve_discovery_slot_for_mode(delete_chain_id, g_mode) or str(delete_chain_id).strip()
+            del_id = (
+                resolve_discovery_slot_for_mode(delete_chain_id, g_mode)
+                or resolve_base1_slot_for_mode(delete_chain_id, g_mode)
+                or str(delete_chain_id).strip()
+            )
             if del_id in ALL_BUILTIN_CHAIN_IDS or del_id in ALL_ENSEMBLE_CHAIN_IDS:
                 raise ValueError("فرمول‌های پایه و توافقی قفل هستند و قابل حذف نمی‌باشند.")
 
@@ -734,9 +896,63 @@ class StorageManager:
             )
             return self.load_chains_state(timeframe=eff_mode)
 
+        # Dedicated locked Base 1 reference slot (`پایه ۱`) update with confirmation from UI / API
+        if chain_id and chain_id in ALL_BASE1_SLOT_IDS:
+            slot_mode, _, badge_code = ALL_BASE1_SLOT_IDS[chain_id]
+            default_b1 = (
+                DEFAULT_TRICODE_PRIORITY_CHAINS[0]
+                if slot_mode == "TRICODE"
+                else DEFAULT_FULLNAME_PRIORITY_CHAINS[0]
+            )
+            existing_b1 = next((c for c in all_chains if c["id"] == chain_id), None) or copy.deepcopy(default_b1)
+            eff_steps = steps if steps is not None else list(existing_b1.get("steps") or [])
+            if len(eff_steps) == 0:
+                raise ValueError("فرمول پایه ۱ مرجع نمی‌تواند خالی باشد؛ حداقل ۱ ستون پیش‌بینی‌کننده لازم است.")
+            updated_b1 = {
+                "id": chain_id,
+                "timeframe": slot_mode,
+                "gematria_mode": slot_mode,
+                "locked_builtin": True,
+                "is_base1_slot": True,
+                "is_custom_base1": True,
+                "is_discovery_slot": False,
+                "is_empty": False,
+                "slot_type": "builtin",
+                "name": build_base1_slot_title(chain_id, eff_steps, name),
+                "method_badge": method_badge or existing_b1.get("method_badge") or badge_code,
+                "order_mode": order_mode or existing_b1.get("order_mode") or "priority",
+                "min_samples": int(
+                    min_samples
+                    if min_samples is not None
+                    else (existing_b1.get("min_samples") or 5)
+                ),
+                "max_cap": (
+                    (int(max_cap) if int(max_cap) > 0 else None)
+                    if max_cap is not None
+                    else existing_b1.get("max_cap")
+                ),
+                "steps": eff_steps,
+            }
+            all_chains = [updated_b1 if c["id"] == chain_id else c for c in all_chains]
+            if slot_mode == "TRICODE":
+                tr_active_id = chain_id
+            else:
+                fn_active_id = chain_id
+            normalized = self._normalize_and_order_chains(all_chains)
+            self._write_json_atomic(
+                self.chains_file,
+                {
+                    "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+                    "active_fullname_chain_id": fn_active_id,
+                    "active_tricode_chain_id": tr_active_id,
+                    "chains": normalized,
+                },
+            )
+            return self.load_chains_state(timeframe=slot_mode)
+
         if chain_id and (chain_id in ALL_BUILTIN_CHAIN_IDS or chain_id in ALL_ENSEMBLE_CHAIN_IDS):
             raise ValueError(
-                "فرمول‌های پایه و توافقی قفل هستند و قابل بازنویسی نمی‌باشند؛ تغییرات را در «فرمول کشف ۱»، «فرمول کشف ۲» یا «فرمول جدید» ذخیره کنید."
+                "فرمول‌های پایه ۲ تا ۵ و توافقی قفل هستند؛ تغییرات را در «🔒 پایه ۱»، «فرمول کشف ۱»، «فرمول کشف ۲» یا «فرمول جدید» ذخیره کنید."
             )
 
         if chain_id and chain_id in ALL_DISCOVERY_SLOT_IDS:

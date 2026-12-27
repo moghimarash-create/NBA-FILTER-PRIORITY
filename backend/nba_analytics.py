@@ -688,9 +688,13 @@ def build_gematria_analytics_report(
     last_settled_dt = fn_ds.settled_dates[-1]
     last_date_obj = datetime.date.fromisoformat(last_settled_dt)
 
-    if window in ("14d", "30d", "60d", "90d"):
-        days_back = {"14d": 14, "30d": 30, "60d": 60, "90d": 90}[window]
+    w_norm = str(window or "all").strip().lower()
+    if w_norm in ("14d", "30d", "1m", "60d", "90d", "3m"):
+        days_back = {"14d": 14, "30d": 30, "1m": 30, "60d": 60, "90d": 90, "3m": 90}[w_norm]
         min_eval_dt = max(second_dt, (last_date_obj - datetime.timedelta(days=days_back)).isoformat())
+    elif w_norm in ("season_2026_27", "season", "current_season", "2026-27", "2026_27"):
+        season_start_year = last_date_obj.year if last_date_obj.month >= 10 else last_date_obj.year - 1
+        min_eval_dt = max(second_dt, f"{season_start_year:04d}-10-01")
     else:
         min_eval_dt = second_dt
 
