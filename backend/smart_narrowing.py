@@ -27,6 +27,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import duckdb
 
 from .asset_config import PRICE_DECIMALS, normalize_gematria_mode
+from .nba_autopsy_gates import (
+    ARENA_POLARITY_REQUIRED_COLS,
+    TEAM_MATCHUP_REQUIRED_COLS,
+    compute_intra_season_pregame_records,
+    evaluate_signal_gates,
+    normalize_signal_gates_config,
+)
 from .schema import BY_INDEX, COLUMNS_94, CORE_3X3_COLUMNS, KEY_GRID_COLUMNS, ColumnSpec, resolve_column
 
 # Predictive column indices eligible for Walk-Forward Priority Optimization in Single-Game NBA Funnel:
@@ -452,41 +459,45 @@ DEFAULT_DISCOVERY_SLOT_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "fullname_discovery_1": {
         "min_samples": 5,
         "steps": [
-            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "BCD_Phase (دقیق)"},
-            {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 10.5, "enabled": True, "label": "Channel_B_Score (±10.5)"},
-            {"col_key": "Channel_C_Score", "mode": "range", "tolerance": 10.5, "enabled": True, "label": "Channel_C_Score (±10.5)"},
-            {"col_key": "Interaction_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Interaction_Regime (دقیق)"},
-            {"col_key": "Astro_Power_Pct", "mode": "range", "tolerance": 10.0, "enabled": True, "label": "Astro_Power_Pct (±10)"},
+            {"col_key": "Neutral_Weight", "mode": "range", "tolerance": 1.675, "enabled": True, "label": "Neutral_Weight (±1.675)"},
+            {"col_key": "Channel_C_Score", "mode": "range", "tolerance": 2.7188, "enabled": True, "label": "Channel_C_Score (±2.7188)"},
+            {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Polarity_Lock (دقیق)"},
+            {"col_key": "ELE-FINAL-2", "mode": "range", "tolerance": 1.0, "enabled": True, "label": "ELE-FINAL-2 (±1)"},
+            {"col_key": "Astro_Power_Raw", "mode": "range", "tolerance": 6.68, "enabled": True, "label": "Astro_Power_Raw (±6.68)"},
+            {"col_key": "Mercury_Pol", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Mercury_Pol (دقیق)"},
         ],
     },
     "fullname_discovery_2": {
         "min_samples": 5,
         "steps": [
-            {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Polarity_Lock (دقیق)"},
-            {"col_key": "Spread_C_vs_B", "mode": "range", "tolerance": 14.0, "enabled": True, "label": "Spread_C_vs_B (±14)"},
-            {"col_key": "ELE-FINAL-2", "mode": "range", "tolerance": 1.0, "enabled": True, "label": "ELE-FINAL-2 (±1)"},
-            {"col_key": "ELE-P-4", "mode": "range", "tolerance": 1.0, "enabled": True, "label": "ELE-P-4 (±1)"},
+            {"col_key": "Hard_Aspect_Count", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Hard_Aspect_Count (دقیق)"},
             {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Ruler_Sync (دقیق)"},
+            {"col_key": "Channel_D_Score", "mode": "range", "tolerance": 4.9375, "enabled": True, "label": "Channel_D_Score (±4.9375)"},
+            {"col_key": "Same_Pct", "mode": "range", "tolerance": 3.5, "enabled": True, "label": "Same_Pct (±3.5)"},
+            {"col_key": "Water_Count", "mode": "range", "tolerance": 1.0, "enabled": True, "label": "Water_Count (±1)"},
+            {"col_key": "Air_Count", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Air_Count (دقیق)"},
         ],
     },
     "tricode_discovery_1": {
         "min_samples": 5,
         "steps": [
-            {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "BCD_Phase (دقیق)"},
-            {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 10.5, "enabled": True, "label": "Channel_B_Score (±10.5)"},
-            {"col_key": "Channel_C_Score", "mode": "range", "tolerance": 10.5, "enabled": True, "label": "Channel_C_Score (±10.5)"},
-            {"col_key": "Interaction_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Interaction_Regime (دقیق)"},
-            {"col_key": "Astro_Power_Pct", "mode": "range", "tolerance": 10.0, "enabled": True, "label": "Astro_Power_Pct (±10)"},
+            {"col_key": "Channel_B_Score", "mode": "range", "tolerance": 2.35, "enabled": True, "label": "Channel_B_Score (±2.35)"},
+            {"col_key": "Opposite_Pct", "mode": "range", "tolerance": 1.4445, "enabled": True, "label": "Opposite_Pct (±1.4445)"},
+            {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Polarity_Lock (دقیق)"},
+            {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Ruler_Sync (دقیق)"},
+            {"col_key": "ELE-PRIM-2", "mode": "range", "tolerance": 1.0, "enabled": True, "label": "ELE-PRIM-2 (±1)"},
+            {"col_key": "ELE-PRIM-4", "mode": "range", "tolerance": 1.0, "enabled": True, "label": "ELE-PRIM-4 (±1)"},
         ],
     },
     "tricode_discovery_2": {
         "min_samples": 5,
         "steps": [
-            {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Polarity_Lock (دقیق)"},
-            {"col_key": "Spread_C_vs_B", "mode": "range", "tolerance": 14.0, "enabled": True, "label": "Spread_C_vs_B (±14)"},
-            {"col_key": "ELE-FINAL-2", "mode": "range", "tolerance": 1.0, "enabled": True, "label": "ELE-FINAL-2 (±1)"},
-            {"col_key": "ELE-P-4", "mode": "range", "tolerance": 1.0, "enabled": True, "label": "ELE-P-4 (±1)"},
             {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Ruler_Sync (دقیق)"},
+            {"col_key": "Opposite_Pct", "mode": "range", "tolerance": 1.4445, "enabled": True, "label": "Opposite_Pct (±1.4445)"},
+            {"col_key": "Spread_C_vs_B", "mode": "range", "tolerance": 3.45, "enabled": True, "label": "Spread_C_vs_B (±3.45)"},
+            {"col_key": "Fast5_Yin", "mode": "range", "tolerance": 2.993, "enabled": True, "label": "Fast5_Yin (±2.993)"},
+            {"col_key": "Same_Count", "mode": "range", "tolerance": 1.0, "enabled": True, "label": "Same_Count (±1)"},
+            {"col_key": "Friend_Count", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Friend_Count (دقیق)"},
         ],
     },
 }
@@ -873,6 +884,9 @@ class _IndexedDataset:
                     self.col_bounds[c.index] = (s_vals[0], s_vals[-1])
                     self.sorted_num_index[c.index] = (s_vals, prefix_masks)
 
+        # Leak-free intra-season pre-game records (`Game_Date_ET < Target_Game_Date_ET` within same season)
+        self.pregame_records: List[Dict[str, Any]] = compute_intra_season_pregame_records(self)
+
     def range_bitmask(self, col_index: int, lo: float, hi: float) -> int:
         """O(log N) exact bitmask of all settled rows where lo <= num_val <= hi."""
         entry = self.sorted_num_index.get(col_index)
@@ -966,6 +980,7 @@ class _IndexedDataset:
                     "home_score": int(round(cl_v)) if cl_v is not None else None,
                     "margin": int(round(ch_v)) if ch_v is not None else None,
                     "total_points": int(round(rt_v)) if rt_v is not None else None,
+                    "pregame": self.pregame_records[pos],
                 }
             )
         return out
@@ -1036,6 +1051,7 @@ class _IndexedDataset:
                 self.str_by_col[8][daily_pos],
             ],
             "geo_fig": self.str_by_col[19][daily_pos],
+            "pregame": self.pregame_records[daily_pos],
             "cells": cells,
         }
 
@@ -1048,6 +1064,7 @@ class SmartNarrowingEngine:
         self._cache: Dict[Tuple[str, str], Tuple[int, _IndexedDataset]] = {}
         self._member_eval_cache: Dict[Tuple[Any, ...], Dict[int, Dict[str, Any]]] = {}
         self._ensemble_window_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._optimizer_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
     def _get_indexed(
         self,
@@ -1079,6 +1096,9 @@ class SmartNarrowingEngine:
             for ek in list(self._ensemble_window_cache.keys()):
                 if ek[0] == profile_id:
                     self._ensemble_window_cache.pop(ek, None)
+            for ok in list(self._optimizer_cache.keys()):
+                if ok[0] == profile_id:
+                    self._optimizer_cache.pop(ok, None)
 
     def get_column_default_tolerances(
         self,
@@ -2634,6 +2654,7 @@ class SmartNarrowingEngine:
         ensemble_id: Optional[str] = None,
         consensus_sizing_enabled: bool = True,
         target_game_id: Optional[str] = None,
+        gates_config: Optional[Dict[str, Any]] = None,
         **_unused_kwargs: Any,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
@@ -2717,6 +2738,23 @@ class SmartNarrowingEngine:
             consensus_sizing_enabled=consensus_sizing_enabled,
         )
 
+        if is_ens:
+            is_3of3_auto = bool(ev.get("is_unanimous"))
+        elif consensus is not None:
+            is_3of3_auto = bool(consensus.get("unanimous") and consensus.get("consensus_dir") == pred_dir)
+        else:
+            is_3of3_auto = True
+
+        norm_gates_cfg = normalize_signal_gates_config(gates_config)
+        pregame_meta = idx_ds.pregame_records[t_pos]
+        signal_gate = evaluate_signal_gates(
+            predicted_dir=pred_dir,
+            is_3of3=is_3of3_auto,
+            confidence_pct=win_rate,
+            pregame_info=pregame_meta,
+            gates_cfg=norm_gates_cfg,
+        )
+
         score_projections = self._compute_nba_score_projections(
             idx_ds=idx_ds,
             target_pos=t_pos,
@@ -2780,6 +2818,9 @@ class SmartNarrowingEngine:
             "score_projections": score_projections,
             "formula_consensus": consensus,
             "consensus_sizing": consensus_sizing,
+            "signal_gate": signal_gate,
+            "pregame_team_strength": pregame_meta,
+            "gates_config": norm_gates_cfg,
         }
 
     # ---- Helper: Compile a single Manual/Excel AutoFilter rule into a bitmask ----
@@ -3000,6 +3041,7 @@ class SmartNarrowingEngine:
         reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
         consensus_sizing_enabled: bool = True,
         target_game_id: Optional[str] = None,
+        gates_config: Optional[Dict[str, Any]] = None,
         **_unused_kwargs: Any,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
@@ -3183,6 +3225,28 @@ class SmartNarrowingEngine:
             formula_consensus=consensus,
             consensus_sizing_enabled=consensus_sizing_enabled,
         )
+        norm_gates_cfg = normalize_signal_gates_config(gates_config)
+        pregame_meta = idx_ds.pregame_records[t_pos]
+        man_pred_dir = score_projections["predicted_dir"]
+        man_is_3of3 = bool(
+            consensus is not None and consensus.get("unanimous") and consensus.get("consensus_dir") == man_pred_dir
+        )
+        man_conf = (
+            round(score_projections["aligned_count"] / score_projections["total_twins"] * 100.0, 2)
+            if score_projections["total_twins"] > 0
+            else 50.0
+        )
+        signal_gate = (
+            evaluate_signal_gates(
+                predicted_dir=man_pred_dir,
+                is_3of3=man_is_3of3,
+                confidence_pct=man_conf,
+                pregame_info=pregame_meta,
+                gates_cfg=norm_gates_cfg,
+            )
+            if man_pred_dir in ("UP", "DOWN")
+            else None
+        )
 
         safe_page = max(1, int(page))
         safe_size = max(10, min(200, int(page_size)))
@@ -3238,9 +3302,12 @@ class SmartNarrowingEngine:
             "score_projections": score_projections,
             "formula_consensus": consensus,
             "consensus_sizing": consensus_sizing,
+            "signal_gate": signal_gate,
+            "pregame_team_strength": pregame_meta,
+            "gates_config": norm_gates_cfg,
         }
 
-    # ---- 3. Tab 3: Historical Scorecard Broken Down by `3/3` and `2/3` Consensus + Upcoming `PENDING` Games ----
+    # ---- 3. Tab 3: Historical Scorecard Broken Down by `3/3` and `2/3` Consensus + Actionable vs NO_TRADE + PENDING ----
     def run_weekly_schedule(
         self,
         profile_id: str,
@@ -3248,7 +3315,7 @@ class SmartNarrowingEngine:
         conn: Optional[duckdb.DuckDBPyConnection],
         tbl: str,
         chain_steps: Sequence[Dict[str, Any]],
-        window: str = "1m",  # '14d' | '1m' | '3m' | '6m' | '1y' | 'all'
+        window: str = "1m",  # '14d' | '1m' | '3m' | 'train_2022_26' | 'season_2026_27' | 'all'
         min_samples: int = 5,
         max_cap: Optional[int] = None,
         order_mode: str = "priority",
@@ -3258,6 +3325,7 @@ class SmartNarrowingEngine:
         timeframe: str = "FULL_NAME",
         ensemble_id: Optional[str] = None,
         reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
+        gates_config: Optional[Dict[str, Any]] = None,
         **_unused_kwargs: Any,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
@@ -3267,6 +3335,7 @@ class SmartNarrowingEngine:
         if not idx_ds.settled_dates and not idx_ds.pending_positions:
             return {"timeframe": tf, "gematria_mode": tf, "weeks": [], "monthly_breakdown": [], "summary": {}, "query_ms": 0.0}
 
+        norm_gates_cfg = normalize_signal_gates_config(gates_config)
         first_settled_dt = idx_ds.settled_dates[0] if idx_ds.settled_dates else ""
         second_dt = (
             next((d for d in idx_ds.settled_dates if d > first_settled_dt), first_settled_dt)
@@ -3276,12 +3345,18 @@ class SmartNarrowingEngine:
         last_settled_date = idx_ds.settled_dates[-1] if idx_ds.settled_dates else idx_ds.dates[-1]
         last_dt = datetime.date.fromisoformat(last_settled_date)
         w_norm = str(window or "season_2026_27").strip().lower()
+        end_iso = (end_date or "").strip()
 
         if start_date and start_date.strip():
             start_monday = start_date.strip()
         elif w_norm in ("all", "5seasons", "all_5_seasons"):
             # Start after Opening Night so every evaluated game has prior settled games (< Game_Date_ET)
             start_monday = second_dt
+        elif w_norm in ("train_2022_26", "train_4seasons", "2022_26", "train"):
+            start_monday = second_dt
+            season_start = resolve_current_nba_season_start(last_settled_date)
+            if not end_iso:
+                end_iso = (datetime.date.fromisoformat(season_start) - datetime.timedelta(days=1)).isoformat()
         elif w_norm in ("season_2026_27", "season", "current_season", "2026-27", "2026_27"):
             season_start = resolve_current_nba_season_start(last_settled_date)
             start_monday = max(second_dt, season_start) if second_dt else season_start
@@ -3301,7 +3376,6 @@ class SmartNarrowingEngine:
             raw_start = (last_dt - datetime.timedelta(days=days_back)).isoformat()
             start_monday = max(second_dt, raw_start) if second_dt else raw_start
 
-        end_iso = (end_date or "").strip()
         norm_ens_id = resolve_ensemble_id_for_mode(ensemble_id, tf) if ensemble_id else None
         is_ens = bool(norm_ens_id and norm_ens_id in ALL_ENSEMBLE_CHAIN_IDS)
         ens_spec: Optional[Dict[str, Any]] = None
@@ -3356,9 +3430,23 @@ class SmartNarrowingEngine:
         t2_pending_up = 0
         t2_pending_dn = 0
 
+        # Actionable Signals vs Smart NO_TRADE / MISMATCH_VETO Scorecards
+        act_games = 0
+        act_wins = 0
+        act_pending = 0
+        nt_games = 0
+        nt_counterfactual_wins = 0
+        nt_avoided_losses = 0
+        nt_mismatch_games = 0
+        nt_mismatch_avoided_losses = 0
+        nt_weak_or_purity_games = 0
+        nt_pending = 0
+        nt_pending_mismatch = 0
+
         for pos in eval_positions:
             d_iso = idx_ds.dates[pos]
             gm = idx_ds.game_meta[pos]
+            pg_info = idx_ds.pregame_records[pos]
             init_pool = idx_ds.walk_forward_pool_mask(d_iso, include_today=False)
 
             ref3_ev = self._evaluate_ensemble_at_pos(
@@ -3417,6 +3505,14 @@ class SmartNarrowingEngine:
             pred_dir = ev["predicted_dir"]
             aligned_c = up_c if pred_dir == "UP" else dn_c
             conf_pct = round(aligned_c / final_n * 100.0, 1) if final_n > 0 else 50.0
+            gate = evaluate_signal_gates(
+                predicted_dir=pred_dir,
+                is_3of3=(consensus_tier == "3/3"),
+                confidence_pct=conf_pct,
+                pregame_info=pg_info,
+                gates_cfg=norm_gates_cfg,
+            )
+
             act_dir = idx_ds.actual_dirs[pos]
             away_sc = idx_ds.num_by_col[89][pos]
             home_sc = idx_ds.num_by_col[90][pos]
@@ -3439,6 +3535,23 @@ class SmartNarrowingEngine:
                         up_losses += 1
                     else:
                         down_losses += 1
+
+                if gate["is_actionable"]:
+                    act_games += 1
+                    if is_win:
+                        act_wins += 1
+                else:
+                    nt_games += 1
+                    if is_win:
+                        nt_counterfactual_wins += 1
+                    else:
+                        nt_avoided_losses += 1
+                    if gate["is_mismatch_veto"]:
+                        nt_mismatch_games += 1
+                        if not is_win:
+                            nt_mismatch_avoided_losses += 1
+                    else:
+                        nt_weak_or_purity_games += 1
 
                 if consensus_tier == "3/3":
                     t3_games += 1
@@ -3464,11 +3577,19 @@ class SmartNarrowingEngine:
                         "wins_3of3": 0,
                         "games_2of3": 0,
                         "wins_2of3": 0,
+                        "actionable_games": 0,
+                        "actionable_wins": 0,
+                        "no_trade_games": 0,
                     }
                 months_dict[ym]["days"] += 1
                 months_dict[ym]["wins"] += 1 if is_win else 0
                 months_dict[ym]["losses"] += 0 if is_win else 1
                 months_dict[ym]["pnl_usd"] = round(months_dict[ym]["pnl_usd"] + day_pnl, 1)
+                if gate["is_actionable"]:
+                    months_dict[ym]["actionable_games"] += 1
+                    months_dict[ym]["actionable_wins"] += 1 if is_win else 0
+                else:
+                    months_dict[ym]["no_trade_games"] += 1
                 if consensus_tier == "3/3":
                     months_dict[ym]["games_3of3"] += 1
                     months_dict[ym]["wins_3of3"] += 1 if is_win else 0
@@ -3478,6 +3599,12 @@ class SmartNarrowingEngine:
             else:
                 outcome = "PENDING"
                 pending_total += 1
+                if gate["is_actionable"]:
+                    act_pending += 1
+                else:
+                    nt_pending += 1
+                    if gate["is_mismatch_veto"]:
+                        nt_pending_mismatch += 1
                 if pred_dir == "UP":
                     pending_up += 1
                 else:
@@ -3512,9 +3639,14 @@ class SmartNarrowingEngine:
                     "wins_3of3": 0,
                     "games_2of3": 0,
                     "wins_2of3": 0,
+                    "actionable_days": 0,
+                    "actionable_wins": 0,
+                    "no_trade_days": 0,
+                    "mismatch_veto_days": 0,
                     "win_rate_pct": None,
                     "win_rate_3of3_pct": None,
                     "win_rate_2of3_pct": None,
+                    "actionable_win_rate_pct": None,
                     "pnl_usd": 0.0,
                     "days": [],
                 }
@@ -3526,6 +3658,14 @@ class SmartNarrowingEngine:
                     wk["wins"] += 1
                 else:
                     wk["losses"] += 1
+                if gate["is_actionable"]:
+                    wk["actionable_days"] += 1
+                    if outcome == "WIN":
+                        wk["actionable_wins"] += 1
+                else:
+                    wk["no_trade_days"] += 1
+                    if gate["is_mismatch_veto"]:
+                        wk["mismatch_veto_days"] += 1
                 if consensus_tier == "3/3":
                     wk["games_3of3"] += 1
                     if outcome == "WIN":
@@ -3592,6 +3732,8 @@ class SmartNarrowingEngine:
                     "applied_preview": " ➔ ".join(ev["applied_summary"][:5]),
                     "geo_fig": idx_ds.str_by_col[19][pos],
                     "bcd_phase": idx_ds.str_by_col[50][pos],
+                    "signal_gate": gate,
+                    "pregame": pg_info,
                 }
             )
 
@@ -3610,6 +3752,11 @@ class SmartNarrowingEngine:
                 wk["win_rate_2of3_pct"] = (
                     round(wk["wins_2of3"] / wk["games_2of3"] * 100.0, 1) if wk["games_2of3"] > 0 else None
                 )
+                wk["actionable_win_rate_pct"] = (
+                    round(wk["actionable_wins"] / wk["actionable_days"] * 100.0, 1)
+                    if wk["actionable_days"] > 0
+                    else None
+                )
                 settled_weeks_count += 1
                 if wr >= 80.0:
                     settled_weeks_80_plus += 1
@@ -3627,11 +3774,17 @@ class SmartNarrowingEngine:
             m_item["win_rate_2of3_pct"] = (
                 round(m_item["wins_2of3"] / m_item["games_2of3"] * 100.0, 1) if m_item["games_2of3"] > 0 else 0.0
             )
+            m_item["actionable_win_rate_pct"] = (
+                round(m_item["actionable_wins"] / m_item["actionable_games"] * 100.0, 2)
+                if m_item["actionable_games"] > 0
+                else 0.0
+            )
             monthly_list.append(m_item)
 
         settled_losses = settled_total - settled_wins
         t3_losses = t3_games - t3_wins
         t2_losses = t2_games - t2_wins
+        act_losses = act_games - act_wins
 
         return {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -3644,6 +3797,7 @@ class SmartNarrowingEngine:
             "dropped_days": 0,
             "start_date": start_monday,
             "last_settled_date": last_settled_date,
+            "gates_config": norm_gates_cfg,
             "summary": {
                 "timeframe": tf,
                 "gematria_mode": tf,
@@ -3655,6 +3809,26 @@ class SmartNarrowingEngine:
                 "dropped_days": 0,
                 "coverage_pct": 100.0,
                 "overall_win_rate_pct": round(settled_wins / settled_total * 100.0, 2) if settled_total > 0 else 0.0,
+                "actionable_signals": {
+                    "games": act_games,
+                    "wins": act_wins,
+                    "losses": act_losses,
+                    "win_rate_pct": round(act_wins / act_games * 100.0, 2) if act_games > 0 else 0.0,
+                    "coverage_pct": round(act_games / settled_total * 100.0, 1) if settled_total > 0 else 0.0,
+                    "pending_games": act_pending,
+                },
+                "no_trade_signals": {
+                    "games": nt_games,
+                    "would_have_won": nt_counterfactual_wins,
+                    "avoided_losses": nt_avoided_losses,
+                    "counterfactual_win_rate_pct": round(nt_counterfactual_wins / nt_games * 100.0, 2) if nt_games > 0 else 0.0,
+                    "share_pct": round(nt_games / settled_total * 100.0, 1) if settled_total > 0 else 0.0,
+                    "mismatch_veto_games": nt_mismatch_games,
+                    "mismatch_avoided_losses": nt_mismatch_avoided_losses,
+                    "weak_or_low_purity_games": nt_weak_or_purity_games,
+                    "pending_games": nt_pending,
+                    "pending_mismatch_veto": nt_pending_mismatch,
+                },
                 "tier_3of3": {
                     "games": t3_games,
                     "wins": t3_wins,
@@ -3710,26 +3884,69 @@ class SmartNarrowingEngine:
         min_samples: int = 5,
         max_steps: int = 6,
         require_day_first: bool = False,
-        target_window: str = "composite",
+        target_window: str = "train_2022_26",
         timeframe: str = "FULL_NAME",
+        enforce_matchup_early: bool = True,
     ) -> Dict[str, Any]:
         """
         Leak-Free Multi-Game Beam-Search Walk-Forward (`Game_Date_ET < Target_Game_Date_ET`) Priority Optimizer
         across all predictive columns of the 94-column NBA dataset (`FULL_NAME` or `TRICODE`).
+
+        Supports:
+          - `enforce_matchup_early=True`: guarantees every candidate chain includes BOTH a Host/Away Matchup
+            predictor from `AR..AZ` (`Channel_B/C/D_Score`, `BCD_Phase`, `Spread_C_vs_B`, `Spread_Regime`)
+            AND a Local Arena Horizon/Polarity predictor (`Ruler_Sync` or `Polarity_Lock`) within `steps[:3]`.
+          - `target_window="train_2022_26"`: zero-overfitting Out-of-Sample discovery mode that computes
+            bounds, beam search, and candidate ranking strictly on Train (`Game_Date_ET < 2026-10-01`, 4 seasons
+            `2022-23..2025-26`) and reports `2026-27` strictly as a Blind Out-of-Sample (`OOS`) test window.
         """
         t0 = time.perf_counter()
         tf = _clean_mode(timeframe)
+        pq_mtime = parquet_path.stat().st_mtime_ns
         idx_ds = self._get_indexed(profile_id, parquet_path, conn, tbl, timeframe=tf)
         if idx_ds.num_settled < 10:
             raise ValueError("تعداد بازی‌های تسویه‌شده برای بهینه‌سازی Walk-Forward کافی نیست (حداقل ۱۰ بازی لازم است).")
 
-        win_keys = ("30d", "90d", "season_2026_27", "all")
-        win_labels = (
-            "برد ۳۰ روز اخیر",
-            "برد ۹۰ روز اخیر",
-            "برد فصل ۲۰۲۶-۲۷",
-            "برد کل ۵ فصل",
+        safe_min = max(1, int(min_samples))
+        safe_depth = max(2, min(8, int(max_steps)))
+        tw_norm = str(target_window or "train_2022_26").strip().lower()
+        is_oos_train = tw_norm in ("train_2022_26", "train_oos", "oos_train", "train_4seasons")
+
+        cache_key = (
+            profile_id,
+            tf,
+            pq_mtime,
+            safe_min,
+            safe_depth,
+            bool(require_day_first),
+            bool(enforce_matchup_early),
+            tw_norm,
         )
+        with self._lock:
+            cached_opt = self._optimizer_cache.get(cache_key)
+        if cached_opt is not None:
+            out_cached = copy.deepcopy(cached_opt)
+            out_cached["query_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            out_cached["cached"] = True
+            return out_cached
+
+        if is_oos_train:
+            win_keys = ("30d", "train_2022_26", "season_2026_27", "all")
+            win_labels = (
+                "۳۰ روز اخیر (OOS)",
+                "آموزش ۴ فصل ۲۲-۲۶ (Train)",
+                "تست کور ۲۰۲۶-۲۷ (OOS)",
+                "برد کل ۵ فصل",
+            )
+        else:
+            win_keys = ("30d", "90d", "season_2026_27", "all")
+            win_labels = (
+                "برد ۳۰ روز اخیر",
+                "برد ۹۰ روز اخیر",
+                "برد فصل ۲۰۲۶-۲۷",
+                "برد کل ۵ فصل",
+            )
+
         last_dt = datetime.date.fromisoformat(idx_ds.settled_dates[-1])
         d_30 = (last_dt - datetime.timedelta(days=30)).isoformat()
         d_90 = (last_dt - datetime.timedelta(days=90)).isoformat()
@@ -3753,6 +3970,19 @@ class SmartNarrowingEngine:
         off_w2 = bisect.bisect_left(eval_s_bits, start_w2)
         off_w3 = bisect.bisect_left(eval_s_bits, start_w3)
 
+        # Chronological Train/OOS boundary (`< d_season` on multi-season datasets, or 75%/25% fallback on 1-season test fixtures)
+        if is_oos_train:
+            if off_w3 >= 6 and off_w3 < n_eval:
+                train_end_off = off_w3
+            else:
+                train_end_off = max(4, min(n_eval - 1, int(n_eval * 0.75)))
+        else:
+            train_end_off = n_eval
+
+        train_bound_sb = eval_s_bits[train_end_off - 1] + 1 if train_end_off > 0 else idx_ds.num_settled
+        n_search = train_end_off if is_oos_train else n_eval
+        half_train_off = max(1, n_search // 2)
+
         grp_map: Dict[str, List[int]] = {}
         for k_idx in range(off_w1, n_eval):
             sb = eval_s_bits[k_idx]
@@ -3768,44 +3998,61 @@ class SmartNarrowingEngine:
             if c.index in NON_PREDICTIVE_INDICES or c.kind == "blank":
                 continue
             fam_key, _ = get_column_family_info(c)
-            if not c.has_numeric:
+            # Include all categorical predictors (including Ruler_Sync which has kind='categorical') as exact match
+            if c.kind == "categorical" or not c.has_numeric:
                 by_v = idx_ds.cat_masks.get(c.index, {})
                 c_strs = idx_ds.str_by_col[c.index]
-                t_masks = [by_v.get(c_strs[idx_ds.settled_positions[sb]], 0) for sb in eval_s_bits]
+                t_masks = [by_v.get(c_strs[idx_ds.settled_positions[sb]], 0) for sb in eval_s_bits[:n_search]]
                 candidates.append((c.col_key, "exact", 0.0, f"{c.name} (دقیق)", fam_key, t_masks))
             else:
-                bounds = idx_ds.col_bounds.get(c.index)
-                if not bounds:
-                    continue
-                mn, mx = bounds
-                span = mx - mn if mx > mn else 1.0
                 c_nums = idx_ds.num_by_col[c.index]
+                if is_oos_train:
+                    tr_vals = [
+                        c_nums[idx_ds.settled_positions[sb]]
+                        for sb in range(train_bound_sb)
+                        if c_nums[idx_ds.settled_positions[sb]] is not None
+                    ]
+                    if not tr_vals:
+                        continue
+                    mn, mx = min(tr_vals), max(tr_vals)
+                else:
+                    bounds = idx_ds.col_bounds.get(c.index)
+                    if not bounds:
+                        continue
+                    mn, mx = bounds
+                span = mx - mn if mx > mn else 1.0
                 if c.kind == "discrete_numeric" and span <= 30:
                     by_v = idx_ds.cat_masks.get(c.index, {})
                     c_strs = idx_ds.str_by_col[c.index]
-                    t_masks_exact = [by_v.get(c_strs[idx_ds.settled_positions[sb]], 0) for sb in eval_s_bits]
+                    t_masks_exact = [by_v.get(c_strs[idx_ds.settled_positions[sb]], 0) for sb in eval_s_bits[:n_search]]
                     candidates.append((c.col_key, "exact", 0.0, f"{c.name} (دقیق)", fam_key, t_masks_exact))
-                    tols = [1.0, 2.0]
+                    tols = ([1.0] if span > 5 else []) if is_oos_train else [1.0, 2.0]
                 else:
-                    tols = [round(span * f, 4) for f in (0.05, 0.10)]
+                    fracs = (0.025, 0.05) if is_oos_train else (0.05, 0.10)
+                    tols = [round(span * f, 4) for f in fracs if round(span * f, 4) > 0]
                 for tol in tols:
                     t_masks_r: List[int] = []
-                    for sb in eval_s_bits:
+                    val_mask_cache: Dict[float, int] = {}
+                    for sb in eval_s_bits[:n_search]:
                         nv = c_nums[idx_ds.settled_positions[sb]]
                         if nv is None:
                             t_masks_r.append(0)
                         else:
-                            lo = round(max(mn, nv - tol), 4)
-                            hi = round(min(mx, nv + tol), 4)
-                            t_masks_r.append(idx_ds.range_bitmask(c.index, lo, hi))
+                            cached_m = val_mask_cache.get(nv)
+                            if cached_m is None:
+                                lo = round(nv - tol, 4)
+                                hi = round(nv + tol, 4)
+                                cached_m = idx_ds.range_bitmask(c.index, lo, hi)
+                                val_mask_cache[nv] = cached_m
+                            t_masks_r.append(cached_m)
                     tol_lbl = "دقیق" if tol == 0 else f"±{tol:g}"
                     candidates.append((c.col_key, "range", tol, f"{c.name} ({tol_lbl})", fam_key, t_masks_r))
 
-        safe_min = max(1, int(min_samples))
-        safe_depth = max(2, min(8, int(max_steps)))
         actual_is_up_eval = [((idx_ds.up_mask >> sb) & 1) for sb in eval_s_bits]
         pchg_eval = [idx_ds.settled_price_changes[sb] for sb in eval_s_bits]
         up_mask_global = idx_ds.up_mask
+        train_tot_up = max(1, sum(actual_is_up_eval[:n_search]))
+        train_tot_dn = max(1, n_search - sum(actual_is_up_eval[:n_search]))
 
         def _lead_col_and_family(ch_idxs: Sequence[int]) -> Tuple[str, str]:
             if not ch_idxs:
@@ -3815,6 +4062,15 @@ class SmartNarrowingEngine:
                 first_ci = ch_idxs[1]
             return candidates[first_ci][0], candidates[first_ci][4]
 
+        def _diversity_bucket(ch_idxs: Sequence[int]) -> str:
+            early_cols = [candidates[i][0] for i in ch_idxs[:3]]
+            m_c = next((c for c in early_cols if c in TEAM_MATCHUP_REQUIRED_COLS), "")
+            a_c = next((c for c in early_cols if c in ARENA_POLARITY_REQUIRED_COLS), "")
+            _, fk = _lead_col_and_family(ch_idxs)
+            if m_c or a_c:
+                return f"{m_c}|{a_c}|{fk}"
+            return fk
+
         def _extend_and_score(
             prev_pools: List[int],
             prev_skipped: List[Tuple[int, ...]],
@@ -3823,26 +4079,106 @@ class SmartNarrowingEngine:
             prev_confs: Optional[List[float]] = None,
         ) -> Tuple[float, float, float, float, float, float, float, List[int], List[Tuple[int, ...]], List[int], List[float]]:
             c_tmasks = candidates[ci][5]
-            new_pools: List[int] = [0] * n_eval
+            new_pools: List[int] = [0] * n_search
             new_skipped: List[Tuple[int, ...]] = prev_skipped.copy()
-            new_preds: List[int] = [0] * n_eval
-            new_confs: List[float] = [50.0] * n_eval
-
-            w1 = w2 = w3 = w4 = 0
-            pnl_w4 = 0.0
-            conf_sum_w4 = 0.0
-            hits_eval = [0] * n_eval
+            new_preds: List[int] = [0] * n_search
+            new_confs: List[float] = [50.0] * n_search
 
             up_m = up_mask_global
             smin = safe_min
             act_arr = actual_is_up_eval
             pchg_arr = pchg_eval
+            has_parent = prev_preds is not None and prev_confs is not None
+
+            if is_oos_train:
+                w_tr = w_h1 = w_h2 = tp_u = tn_d = pred_dn = 0
+                pnl_tr = 0.0
+                conf_sum_tr = 0.0
+
+                for k_i in range(n_search):
+                    p_cur = prev_pools[k_i]
+                    sk_cur = prev_skipped[k_i]
+                    tm = c_tmasks[k_i]
+                    unchanged = False
+                    if tm:
+                        nxt = p_cur & tm
+                        if nxt == p_cur and has_parent:
+                            unchanged = True
+                        elif nxt.bit_count() >= smin:
+                            p_cur = nxt
+                        else:
+                            sk_cur = sk_cur + (tm,)
+                            new_skipped[k_i] = sk_cur
+                    elif has_parent:
+                        unchanged = True
+                    new_pools[k_i] = p_cur
+
+                    if unchanged and prev_preds is not None and prev_confs is not None:
+                        pred = prev_preds[k_i]
+                        conf_k = prev_confs[k_i]
+                    else:
+                        tot_c = p_cur.bit_count()
+                        up_c = (p_cur & up_m).bit_count()
+                        dn_c = tot_c - up_c
+                        if up_c > dn_c:
+                            pred = 1
+                        elif dn_c > up_c:
+                            pred = 0
+                        else:
+                            pred = -1
+                            for sm in sk_cur:
+                                sub_m = p_cur & sm
+                                sn = sub_m.bit_count()
+                                if sn >= 1:
+                                    su = (sub_m & up_m).bit_count()
+                                    sd = sn - su
+                                    if su != sd:
+                                        pred = 1 if su > sd else 0
+                                        break
+                            if pred == -1:
+                                msb = p_cur.bit_length() - 1
+                                pred = ((up_m >> msb) & 1) if msb >= 0 else 1
+                        conf_k = (max(up_c, dn_c) / tot_c * 100.0) if tot_c > 0 else 50.0
+
+                    new_preds[k_i] = pred
+                    new_confs[k_i] = conf_k
+                    if pred == 0:
+                        pred_dn += 1
+                    act_v = act_arr[k_i]
+                    if pred == act_v:
+                        w_tr += 1
+                        if k_i < half_train_off:
+                            w_h1 += 1
+                        else:
+                            w_h2 += 1
+                        if act_v == 1:
+                            tp_u += 1
+                        else:
+                            tn_d += 1
+                    chg = pchg_arr[k_i]
+                    pnl_tr += chg if pred == 1 else -chg
+                    conf_sum_tr += conf_k
+
+                wr_tr = w_tr / max(1, n_search) * 100.0
+                wr_h1 = w_h1 / max(1, half_train_off) * 100.0
+                wr_h2 = w_h2 / max(1, n_search - half_train_off) * 100.0
+                bal_acc = 0.5 * (tp_u / train_tot_up + tn_d / train_tot_dn) * 100.0
+                avg_conf = conf_sum_tr / max(1, n_search)
+                dn_share = pred_dn / max(1, n_search) * 100.0
+                degen_pen = max(0.0, 20.0 - min(dn_share, 100.0 - dn_share)) * 0.25
+                conf_bonus = (avg_conf - 50.0) * 0.06
+                blend = wr_tr * 0.45 + bal_acc * 0.40 + min(wr_h1, wr_h2) * 0.15 + conf_bonus - degen_pen
+                return blend, wr_h2, wr_tr, bal_acc, wr_tr, pnl_tr, avg_conf, new_pools, new_skipped, new_preds, new_confs
+
+            w1 = w2 = w3 = w4 = 0
+            pnl_w4 = 0.0
+            conf_sum_w4 = 0.0
+            hits_eval = [0] * n_search
             ow1 = off_w1
             ow2 = off_w2
             ow3 = off_w3
-            has_parent = prev_preds is not None and prev_confs is not None
 
-            for k_i in range(n_eval):
+            for k_i in range(n_search):
                 p_cur = prev_pools[k_i]
                 sk_cur = prev_skipped[k_i]
                 tm = c_tmasks[k_i]
@@ -3903,10 +4239,10 @@ class SmartNarrowingEngine:
                         if k_i >= ow1:
                             w1 += ok
 
-            n1 = max(1, n_eval - ow1)
-            n2 = max(1, n_eval - ow2)
-            n3 = max(1, n_eval - ow3)
-            n4 = max(1, n_eval)
+            n1 = max(1, n_search - ow1)
+            n2 = max(1, n_search - ow2)
+            n3 = max(1, n_search - ow3)
+            n4 = max(1, n_search)
 
             a1 = w1 / n1 * 100.0
             a2 = w2 / n2 * 100.0
@@ -3921,13 +4257,13 @@ class SmartNarrowingEngine:
             wk_bonus = (w80 / total_groups_w1) * 4.0
             conf_bonus = (avg_conf - 50.0) * 0.04
 
-            if target_window in ("14d", "30d", "1m"):
+            if tw_norm in ("14d", "30d", "1m"):
                 blend = a1 * 0.55 + a2 * 0.20 + a4 * 0.25 + wk_bonus
-            elif target_window in ("90d", "3m"):
+            elif tw_norm in ("90d", "3m"):
                 blend = a2 * 0.55 + a3 * 0.20 + a4 * 0.25 + conf_bonus
-            elif target_window in ("season_2026_27", "current_season"):
+            elif tw_norm in ("season_2026_27", "current_season"):
                 blend = a3 * 0.55 + a4 * 0.30 + a2 * 0.15 + conf_bonus
-            elif target_window in ("all", "5seasons", "season", "1y"):
+            elif tw_norm in ("all", "5seasons", "season", "1y"):
                 blend = a4 * 0.65 + a3 * 0.20 + a2 * 0.15 + conf_bonus
             else:
                 blend = a1 * 0.20 + a2 * 0.20 + a3 * 0.25 + a4 * 0.35 + wk_bonus + conf_bonus
@@ -3935,11 +4271,12 @@ class SmartNarrowingEngine:
             return blend, a1, a2, a3, a4, pnl_w4, avg_conf, new_pools, new_skipped, new_preds, new_confs
 
         # STRICT ZERO-LEAKAGE INITIAL POOLS: strictly `< Game_Date_ET` (never `(1 << sb) - 1` which leaks same-night games!)
-        init_pools = [
+        init_pools_all = [
             idx_ds.walk_forward_pool_mask(idx_ds.settled_dates[sb], include_today=False)
             for sb in eval_s_bits
         ]
-        init_skipped: List[Tuple[int, ...]] = [() for _ in range(n_eval)]
+        init_pools = init_pools_all[:n_search]
+        init_skipped: List[Tuple[int, ...]] = [() for _ in range(n_search)]
         init_preds: Optional[List[int]] = None
         init_confs: Optional[List[float]] = None
         initial_chain: List[int] = []
@@ -3951,12 +4288,19 @@ class SmartNarrowingEngine:
                     init_pools, init_skipped, day_ci
                 )
 
+        req_top_k = min(3, safe_depth)
+        allow_one_missing_when_short = 1 if (require_day_first and req_top_k < 3) else 0
+        min_harvest_depth = req_top_k if enforce_matchup_early else 2
+
         beam: List[
             Tuple[List[int], float, List[int], List[Tuple[int, ...]], Optional[List[int]], Optional[List[float]]]
         ] = [(initial_chain, 0.0, init_pools, init_skipped, init_preds, init_confs)]
         harvested: List[Tuple[float, float, float, float, float, float, float, List[int]]] = []
 
         start_d = len(initial_chain) + 1
+        active_cands: List[int] = list(range(len(candidates)))
+        beam_width = 6 if n_search > 2000 else 10
+
         for _depth in range(start_d, safe_depth + 1):
             nxt_all: List[
                 Tuple[
@@ -3978,10 +4322,18 @@ class SmartNarrowingEngine:
                 used_cols = {candidates[ci][0] for ci in ch}
                 if "DAY" in used_cols or "Weekday" in used_cols or "Day_Ruler" in used_cols:
                     used_cols |= {"DAY", "Weekday", "Day_Ruler"}
-                for ci in range(len(candidates)):
+                for ci in active_cands:
                     if candidates[ci][0] in used_cols:
                         continue
                     c_ch = ch + [ci]
+                    if enforce_matchup_early:
+                        early_set = {candidates[idx_c][0] for idx_c in c_ch[:req_top_k]}
+                        has_m = bool(early_set & TEAM_MATCHUP_REQUIRED_COLS)
+                        has_a = bool(early_set & ARENA_POLARITY_REQUIRED_COLS)
+                        missing_req = (0 if has_m else 1) + (0 if has_a else 1)
+                        rem_early_slots = max(0, req_top_k - len(c_ch))
+                        if missing_req > rem_early_slots + allow_one_missing_when_short:
+                            continue
                     sc, a1, a2, a3, a4, pnl4, aconf, n_pools, n_skipped, n_preds, n_confs = _extend_and_score(
                         b_pools, b_skipped, ci, b_preds, b_confs
                     )
@@ -3991,15 +4343,34 @@ class SmartNarrowingEngine:
 
             nxt_all.sort(key=lambda x: (-x[0], -x[4], -x[3], -x[2], -x[5], -x[6]))
 
-            if _depth >= 2:
-                harvested.extend((x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]) for x in nxt_all[:4])
+            # After evaluating all 94-col candidates at first free depth on large 5-season pools,
+            # retain top 64 single-step performers + 100% of AR..AZ, Arena Polarity, and family leaders
+            if _depth == start_d and n_search > 2000 and len(candidates) > 70:
+                keep_cis: set[int] = {
+                    i
+                    for i, c_tup in enumerate(candidates)
+                    if c_tup[0] in TEAM_MATCHUP_REQUIRED_COLS
+                    or c_tup[0] in ARENA_POLARITY_REQUIRED_COLS
+                    or c_tup[0] == "DAY"
+                }
+                fam_kept: Dict[str, int] = {}
+                for x in nxt_all:
+                    last_ci = x[7][-1]
+                    fk_c = candidates[last_ci][4]
+                    if len(keep_cis) < 64 or fam_kept.get(fk_c, 0) < 4:
+                        keep_cis.add(last_ci)
+                        fam_kept[fk_c] = fam_kept.get(fk_c, 0) + 1
+                active_cands = sorted(keep_cis)
+
+            if _depth >= min_harvest_depth:
+                harvested.extend((x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]) for x in nxt_all[:5])
                 seen_fam_d: set[str] = set()
                 for x in nxt_all:
-                    _, f_key = _lead_col_and_family(x[7])
-                    if f_key and f_key not in seen_fam_d:
-                        seen_fam_d.add(f_key)
+                    b_key = _diversity_bucket(x[7])
+                    if b_key and b_key not in seen_fam_d:
+                        seen_fam_d.add(b_key)
                         harvested.append((x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]))
-                        if len(seen_fam_d) >= 5:
+                        if len(seen_fam_d) >= 7:
                             break
 
             next_beam: List[
@@ -4010,27 +4381,27 @@ class SmartNarrowingEngine:
             for x in nxt_all[:4]:
                 sig_b = tuple(x[7])
                 seen_beam_sigs.add(sig_b)
-                _, f_key = _lead_col_and_family(x[7])
-                fam_counts[f_key] = fam_counts.get(f_key, 0) + 1
+                b_key = _diversity_bucket(x[7])
+                fam_counts[b_key] = fam_counts.get(b_key, 0) + 1
                 next_beam.append((x[7], x[0], x[8], x[9], x[10], x[11]))
 
             for x in nxt_all:
-                if len(next_beam) >= 8:
+                if len(next_beam) >= beam_width:
                     break
                 sig_b = tuple(x[7])
                 if sig_b in seen_beam_sigs:
                     continue
-                _, f_key = _lead_col_and_family(x[7])
-                if fam_counts.get(f_key, 0) < 1:
+                b_key = _diversity_bucket(x[7])
+                if fam_counts.get(b_key, 0) < 1:
                     seen_beam_sigs.add(sig_b)
-                    fam_counts[f_key] = fam_counts.get(f_key, 0) + 1
+                    fam_counts[b_key] = fam_counts.get(b_key, 0) + 1
                     next_beam.append((x[7], x[0], x[8], x[9], x[10], x[11]))
 
             beam = next_beam
 
         harvested.sort(key=lambda x: (-x[0], -x[4], -x[3], -x[2], -x[5], -x[6], len(x[7])))
 
-        finalists: List[List[int]] = []
+        finalists: List[Tuple[List[int], float, float]] = []
         seen_sets: set[Tuple[Tuple[str, str, float], ...]] = set()
         fam_final_cnt: Dict[str, int] = {}
         for item in harvested:
@@ -4039,10 +4410,10 @@ class SmartNarrowingEngine:
             if sig in seen_sets:
                 continue
             seen_sets.add(sig)
-            _, fk = _lead_col_and_family(ch)
-            fam_final_cnt[fk] = fam_final_cnt.get(fk, 0) + 1
-            finalists.append(ch)
-            if len(finalists) >= 10:
+            bk = _diversity_bucket(ch)
+            fam_final_cnt[bk] = fam_final_cnt.get(bk, 0) + 1
+            finalists.append((ch, item[0], item[6]))
+            if len(finalists) >= 8:
                 break
         for item in harvested:
             if len(finalists) >= 16:
@@ -4051,18 +4422,18 @@ class SmartNarrowingEngine:
             sig = tuple((candidates[ci][0], candidates[ci][1], candidates[ci][2]) for ci in ch)
             if sig in seen_sets:
                 continue
-            _, fk = _lead_col_and_family(ch)
-            if fam_final_cnt.get(fk, 0) < 2:
+            bk = _diversity_bucket(ch)
+            if fam_final_cnt.get(bk, 0) < 2:
                 seen_sets.add(sig)
-                fam_final_cnt[fk] = fam_final_cnt.get(fk, 0) + 1
-                finalists.append(ch)
+                fam_final_cnt[bk] = fam_final_cnt.get(bk, 0) + 1
+                finalists.append((ch, item[0], item[6]))
 
         def _exact_verify_4windows(steps_out: List[Dict[str, Any]]) -> Dict[str, Any]:
             resolved_ch = self._resolve_chain_steps(steps_out)
             per_k: List[Tuple[int, float, float, str]] = []
             for k_i, sb in enumerate(eval_s_bits):
                 pos = idx_ds.settled_positions[sb]
-                init_p = init_pools[k_i]
+                init_p = init_pools_all[k_i]
                 ev = self._evaluate_day_narrowing(
                     idx_ds=idx_ds,
                     target_pos=pos,
@@ -4083,8 +4454,8 @@ class SmartNarrowingEngine:
                 wk_key = _iso_week_monday(idx_ds.dates[pos])[0]
                 per_k.append((is_win, d_pnl, conf, wk_key))
 
-            def _agg_slice(start_off: int) -> Dict[str, Any]:
-                sub = per_k[start_off:]
+            def _agg_slice(start_off: int, end_off: Optional[int] = None) -> Dict[str, Any]:
+                sub = per_k[start_off:end_off]
                 cnt = len(sub)
                 if cnt == 0:
                     return {
@@ -4123,13 +4494,13 @@ class SmartNarrowingEngine:
 
             return {
                 "w1": _agg_slice(off_w1),
-                "w2": _agg_slice(off_w2),
-                "w3": _agg_slice(off_w3),
+                "w2": _agg_slice(0, train_end_off) if is_oos_train else _agg_slice(off_w2),
+                "w3": _agg_slice(train_end_off, n_eval) if is_oos_train else _agg_slice(off_w3),
                 "w4": _agg_slice(0),
             }
 
         verified_candidates: List[Dict[str, Any]] = []
-        for ch in finalists:
+        for ch, train_obj_score, train_avg_conf in finalists:
             steps_out = [
                 {
                     "col_key": candidates[ci][0],
@@ -4140,6 +4511,10 @@ class SmartNarrowingEngine:
                 }
                 for ci in ch
             ]
+            early_col_keys = [s["col_key"] for s in steps_out[:req_top_k]]
+            matchup_cols_early = [ck for ck in early_col_keys if ck in TEAM_MATCHUP_REQUIRED_COLS]
+            arena_cols_early = [ck for ck in early_col_keys if ck in ARENA_POLARITY_REQUIRED_COLS]
+
             lead_ck, _ = _lead_col_and_family(ch)
             lead_spec = col_spec_by_key.get(lead_ck) or col_spec_by_key[steps_out[0]["col_key"]]
             fam_key, fam_lbl = get_column_family_info(lead_spec)
@@ -4158,6 +4533,12 @@ class SmartNarrowingEngine:
                     "lead_excel_letter": lead_spec.excel_letter,
                     "lead_family_key": fam_key,
                     "lead_family_label": fam_lbl,
+                    "has_early_matchup_and_arena": bool(matchup_cols_early and arena_cols_early),
+                    "early_matchup_cols": matchup_cols_early,
+                    "early_arena_cols": arena_cols_early,
+                    "train_objective_score": round(train_obj_score, 4),
+                    "train_avg_confidence_pct": round(train_avg_conf, 2),
+                    "is_oos_discovery": is_oos_train,
                     "w1_key": win_keys[0],
                     "w2_key": win_keys[1],
                     "w3_key": win_keys[2],
@@ -4196,7 +4577,7 @@ class SmartNarrowingEngine:
                     "days_1y": s4["days"],
                     "pnl_1y_usd": s4["pnl_usd"],
                     "tp1_hit_pct": s4["win_rate_pct"],
-                    "avg_confidence_pct": s4["avg_confidence_pct"],
+                    "avg_confidence_pct": s2["avg_confidence_pct"] if is_oos_train else s4["avg_confidence_pct"],
                     "coverage_pct": 100.0,
                     "chain_title": " ← ".join(s["label"] for s in steps_out),
                     "steps": steps_out,
@@ -4204,19 +4585,27 @@ class SmartNarrowingEngine:
             )
 
         def _nba_sort_key(c_item: Dict[str, Any]) -> Tuple[Any, ...]:
+            if is_oos_train:
+                # Zero Selection Bias on OOS `2026-27` (`w3`) or `30d` (`w1`): rank 100% by Train `2022-26` metrics ONLY!
+                return (
+                    -round(c_item["train_objective_score"], 4),
+                    -round(c_item["w2_win_rate"], 4),
+                    -round(c_item["train_avg_confidence_pct"], 4),
+                    c_item["steps_count"],
+                )
             r1, r2, r3, r4 = (
                 c_item["w1_win_rate"],
                 c_item["w2_win_rate"],
                 c_item["w3_win_rate"],
                 c_item["w4_win_rate"],
             )
-            if target_window in ("14d", "30d", "1m"):
+            if tw_norm in ("14d", "30d", "1m"):
                 prim = round(r1, 4)
-            elif target_window in ("90d", "3m"):
+            elif tw_norm in ("90d", "3m"):
                 prim = round(r2, 4)
-            elif target_window in ("season_2026_27", "current_season"):
+            elif tw_norm in ("season_2026_27", "current_season"):
                 prim = round(r3, 4)
-            elif target_window in ("all", "5seasons", "season", "1y"):
+            elif tw_norm in ("all", "5seasons", "season", "1y"):
                 prim = round(r4, 4)
             else:
                 prim = round(r1 * 0.20 + r2 * 0.20 + r3 * 0.25 + r4 * 0.35, 4)
@@ -4235,11 +4624,17 @@ class SmartNarrowingEngine:
         for r_idx, item in enumerate(top_chains_out, start=1):
             item["rank"] = r_idx
 
-        return {
+        result_payload = {
             "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "cached": False,
             "timeframe": tf,
             "gematria_mode": tf,
             "target_window": target_window,
+            "is_oos_discovery": is_oos_train,
+            "enforce_matchup_early": bool(enforce_matchup_early),
+            "train_games_count": n_search if is_oos_train else n_eval,
+            "oos_test_games_count": max(0, n_eval - train_end_off) if is_oos_train else 0,
+            "train_cutoff_date": d_season if is_oos_train else None,
             "window_keys": list(win_keys),
             "window_labels": list(win_labels),
             "short_window_key": win_keys[0],
@@ -4252,3 +4647,6 @@ class SmartNarrowingEngine:
             "require_day_first": bool(require_day_first),
             "chains": top_chains_out,
         }
+        with self._lock:
+            self._optimizer_cache[cache_key] = copy.deepcopy(result_payload)
+        return result_payload

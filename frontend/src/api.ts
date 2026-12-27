@@ -20,6 +20,7 @@ import {
   PriorityChain,
   SheetsConfig,
   SheetsSyncResponse,
+  SignalGatesConfig,
   WeeklyScheduleResponse,
 } from './types';
 
@@ -408,12 +409,31 @@ export const api = {
     return requestJson(`/api/weekly/schedule?q=${encoded}`);
   },
 
+  getGatesConfig(): Promise<{
+    ok: boolean;
+    gates_config: SignalGatesConfig;
+  }> {
+    return requestJson('/api/gates/config');
+  },
+
+  saveGatesConfig(patch: Partial<SignalGatesConfig>): Promise<{
+    ok: boolean;
+    gates_config: SignalGatesConfig;
+    message?: string;
+  }> {
+    return requestJson('/api/gates/config', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    });
+  },
+
   runPriorityOptimizer(payload: {
     profile_id: string;
     timeframe?: GematriaMode;
     min_samples: number;
     max_steps: number;
     require_day_first: boolean;
+    enforce_matchup_early?: boolean;
     target_window: string;
   }): Promise<OptimizerResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));

@@ -79,8 +79,9 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   const isTricode = timeframe === 'TRICODE';
   const [minSamples, setMinSamples] = useState<number>(activeChain?.min_samples ?? 5);
   const [maxSteps, setMaxSteps] = useState<number>(6);
-  const [requireDayFirst, setRequireDayFirst] = useState<boolean>(true);
-  const [targetWindow, setTargetWindow] = useState<string>('composite');
+  const [requireDayFirst, setRequireDayFirst] = useState<boolean>(false);
+  const [enforceMatchupEarly, setEnforceMatchupEarly] = useState<boolean>(true);
+  const [targetWindow, setTargetWindow] = useState<string>('train_2022_26');
   const [diversifyFamilies, setDiversifyFamilies] = useState<boolean>(true);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [results, setResults] = useState<OptimizedChainCandidate[]>([]);
@@ -89,6 +90,9 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
     ms: number;
     candidates: number;
     windowLabels: string[];
+    isOos?: boolean;
+    trainGames?: number;
+    oosGames?: number;
   } | null>(null);
 
   const [ensembleBoard, setEnsembleBoard] = useState<EnsembleLeaderboardResponse | null>(null);
@@ -100,7 +104,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
     setMetaInfo(null);
     setPendingBase1Cand(null);
     setMinSamples(activeChain?.min_samples ?? 5);
-    setTargetWindow('composite');
+    setTargetWindow('train_2022_26');
   }, [timeframe, activeChain?.min_samples]);
 
   const base1Id = isTricode ? 'nba-tricode-base-1' : 'nba-fullname-base-1';
@@ -199,6 +203,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
         min_samples: minSamples,
         max_steps: maxSteps,
         require_day_first: requireDayFirst,
+        enforce_matchup_early: enforceMatchupEarly,
         target_window: targetWindow,
       });
       setResults(res.chains);
@@ -206,9 +211,12 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
         ms: res.query_ms,
         candidates: res.evaluated_candidates,
         windowLabels: res.window_labels || [],
+        isOos: res.is_oos_discovery,
+        trainGames: res.train_games_count,
+        oosGames: res.oos_test_games_count,
       });
       onNotify(
-        `بهینه‌سازی ۹۴ ستون بدون نشت هم‌شب (${timeframe}) روی ${res.evaluated_candidates} کاندید در ${res.query_ms} میلی‌ثانیه کامل شد.`
+        `بهینه‌سازی بدون بیش‌برازش ۹۴ ستون (${timeframe}) روی ${res.evaluated_candidates} کاندید در ${res.query_ms} میلی‌ثانیه کامل شد.`
       );
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : 'خطا در اجرای بهینه‌ساز', true);
@@ -254,11 +262,17 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
     onNotify(`فرمول #${cand.rank} به لیست فرمول‌های حالت ${timeframe} اضافه و فعال شد.`);
   };
 
-  const boardLabels = ensembleBoard?.window_labels || metaInfo?.windowLabels || [];
+  const boardLabels = ensembleBoard?.window_labels || [];
   const hdrW1 = boardLabels[0] || '۳۰ روز اخیر';
   const hdrW2 = boardLabels[1] || '۹۰ روز اخیر';
   const hdrW3 = boardLabels[2] || 'فصل جاری ۲۰۲۶-۲۷';
   const hdrW4 = boardLabels[3] || 'کل ۵ فصل';
+
+  const optLabels = metaInfo?.windowLabels || [];
+  const optHdrW1 = optLabels[0] || (targetWindow === 'train_2022_26' ? '۳۰ روز اخیر (OOS)' : hdrW1);
+  const optHdrW2 = optLabels[1] || (targetWindow === 'train_2022_26' ? 'آموزش ۴ فصل ۲۲-۲۶ (Train)' : hdrW2);
+  const optHdrW3 = optLabels[2] || (targetWindow === 'train_2022_26' ? 'تست کور ۲۰۲۶-۲۷ (OOS)' : hdrW3);
+  const optHdrW4 = optLabels[3] || hdrW4;
 
   const ensembleSummaryPills = useMemo(() => {
     if (!sortedEnsembles.length) {
@@ -282,6 +296,11 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
       <span className="rounded bg-slate-900 text-amber-300 px-2 py-0.5 font-mono font-bold">
         {timeframe} · MIN-{minSamples} · DEPTH-{maxSteps}
       </span>
+      {enforceMatchupEarly && (
+        <span className="rounded bg-sky-100 border border-sky-300 text-sky-950 px-2 py-0.5 font-bold">
+          قید AR..AZ + قطبیت استادیوم در ۳ پله اول
+        </span>
+      )}
       <span className="rounded bg-emerald-50 border border-emerald-200 text-emerald-900 px-2 py-0.5 font-bold">
         Game_Date_ET &lt; Target
       </span>
@@ -491,7 +510,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
       {/* Box 1: Optimizer Parameters & Settings */}
       <CollapsibleBox
         storageKey="tab4_optimizer_params"
-        title={`۱. پارامترهای موتور کشف بهترین ستون‌های اولویت‌دار ۹۴ ستونی برای حالت ${timeframe}`}
+        title={`۱. پارامترهای موتور کشف بدون بیش‌برازش ۹۴ ستونی برای حالت ${timeframe} (قید AR..AZ + قطبیت استادیوم)`}
         icon={<SlidersHorizontal className="h-4 w-4 text-orange-600" />}
         summaryPills={paramsSummaryPills}
         headerRight={
@@ -507,9 +526,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
         bodyClassName="p-4 border-t border-slate-200/80 space-y-3"
       >
         <p className="text-xs text-slate-600 leading-relaxed">
-          این موتور تمام ستون‌های پیش‌بین جدول ۹۴ ستونی حالت <b>{timeframe}</b> (شامل ساعات سیاره‌ای محلی استادیوم،{' '}
-          <span className="font-mono">ASC/MC</span>، کانال‌های <span className="font-mono">BCD</span> روی{' '}
-          <span className="font-mono">DEG1/DEG2/DEG3</span> و رمل <span className="font-mono">GEO-FIG</span>) را با گارد صفر نشت هم‌شب (<b className="font-mono">Game_Date_ET &lt; Target</b>) در ۴ بازه زمانی فصل آزمایش کرده و بهترین زنجیره‌ها را برای ذخیره در اسلات‌های مستقل <b>کشف ۱</b> و <b>کشف ۲</b> استخراج می‌کند.
+          این موتور با قید اجباری حضور هم‌زمان <b>ستون‌های تقابل میزبان/میهمان (AR..AZ)</b> و <b>افق/قطبیت محلی استادیوم (Ruler_Sync / Polarity_Lock)</b> در ۳ پله اول، جستجو و رتبه‌بندی را صرفاً روی ۴ فصل آموزش (<b className="font-mono">2022-23 .. 2025-26</b>) انجام داده و فصل جاری <b className="font-mono">2026-27</b> را به عنوان تست کور Out-of-Sample بدون هیچ بیش‌برازش (Selection Bias = 0) گزارش می‌کند.
         </p>
 
         <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -544,22 +561,38 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
           </div>
 
           <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-md px-2.5 h-8 text-xs">
-            <span className="text-slate-600">معیار رتبه‌بندی:</span>
+            <span className="text-slate-600">مد کشف و ارزیابی:</span>
             <select
               id="optimizer-target-window-select"
+              data-testid="optimizer-target-window-select"
               value={targetWindow}
               onChange={(e) => setTargetWindow(e.target.value)}
               className="bg-transparent font-bold text-slate-800 focus:outline-none"
             >
+              <option value="train_2022_26">
+                کشف بدون بیش‌برازش: Train ۴ فصل ۲۰۲۲-۲۶ ← تست کور OOS ۲۰۲۶-۲۷ ★ پیشنهادی
+              </option>
               <option value="composite">
-                ترکیبی چندبازه ۵ فصله ضد-Overfit (۳۰ روز + ۹۰ روز + فصل ۲۰۲۶-۲۷ + کل ۵ فصل) ★ پیشنهادی
+                ترکیبی چندبازه ۵ فصله (۳۰ روز + ۹۰ روز + فصل ۲۰۲۶-۲۷ + کل ۵ فصل)
               </option>
               <option value="30d">پایداری ۳۰ روز اخیر</option>
               <option value="90d">پایداری ۹۰ روز اخیر</option>
-              <option value="season_2026_27">حداکثر نرخ برد فصل جاری ۲۰۲۶-۲۷</option>
-              <option value="all">حداکثر پایداری کل ۵ فصل</option>
+              <option value="season_2026_27">نرخ برد فصل جاری ۲۰۲۶-۲۷</option>
+              <option value="all">پایداری کل ۵ فصل</option>
             </select>
           </div>
+
+          <label className="flex items-center gap-1.5 text-xs font-extrabold text-sky-950 bg-sky-50 border border-sky-300 rounded-md px-2.5 py-1 cursor-pointer">
+            <input
+              id="chk-enforce-matchup-early"
+              data-testid="chk-enforce-matchup-early"
+              type="checkbox"
+              checked={enforceMatchupEarly}
+              onChange={(e) => setEnforceMatchupEarly(e.target.checked)}
+              className="accent-sky-700"
+            />
+            <span>قید اجباری AR..AZ + قطبیت استادیوم در ۳ پله اول</span>
+          </label>
 
           <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
             <input
@@ -568,7 +601,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
               onChange={(e) => setRequireDayFirst(e.target.checked)}
               className="accent-orange-600"
             />
-            <span>شروع با ستون DAY (هم‌روز هفته بازی)</span>
+            <span>شروع با DAY</span>
           </label>
 
           <button
@@ -584,8 +617,8 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
             <Zap className="h-3.5 w-3.5" />
             <span>
               {isRunning
-                ? 'در حال جستجوی Walk-Forward روی ۵ فصل (۹۴ ستون)...'
-                : `اجرای کشف بهترین اولویت ۹۴ ستون (${timeframe})`}
+                ? 'در حال جستجوی بدون بیش‌برازش (۹۴ ستون)...'
+                : `اجرای کشف تیم‌محور ۹۴ ستون (${timeframe})`}
             </span>
           </button>
         </div>
@@ -655,26 +688,34 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
           <div className="py-6 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
             <Sparkles className="h-5 w-5 text-amber-500" />
             <span>
-              روی دکمه «اجرای کشف بهترین اولویت ۹۴ ستون ({timeframe})» کلیک کنید تا بهترین زنجیره‌های بدون نشت داده روی دیتاست ۵ فصله استخراج شوند و بتوانید آن‌ها را در <b>🔒 پایه ۱</b>، <b>کشف ۱</b> و <b>کشف ۲</b> بنشانید.
+              روی دکمه «اجرای کشف تیم‌محور ۹۴ ستون ({timeframe})» کلیک کنید تا بهترین زنجیره‌های بدون بیش‌برازش از ۴ فصل Train استخراج و روی فصل جاری تست کور شوند.
             </span>
           </div>
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <label
-                htmlFor="chk-optimizer-family-diversity"
-                className="inline-flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50/70 px-2.5 py-1 font-bold text-indigo-950 cursor-pointer"
-              >
-                <input
-                  id="chk-optimizer-family-diversity"
-                  data-testid="chk-optimizer-family-diversity"
-                  type="checkbox"
-                  checked={diversifyFamilies}
-                  onChange={(e) => setDiversifyFamilies(e.target.checked)}
-                  className="accent-indigo-700"
-                />
-                <span>تنوع خانواده ستون‌ها (حداکثر ۲ فرمول از هر ستون آغازین)</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="chk-optimizer-family-diversity"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50/70 px-2.5 py-1 font-bold text-indigo-950 cursor-pointer"
+                >
+                  <input
+                    id="chk-optimizer-family-diversity"
+                    data-testid="chk-optimizer-family-diversity"
+                    type="checkbox"
+                    checked={diversifyFamilies}
+                    onChange={(e) => setDiversifyFamilies(e.target.checked)}
+                    className="accent-indigo-700"
+                  />
+                  <span>تنوع خانواده ستون‌ها (حداکثر ۲ فرمول از هر ستون آغازین)</span>
+                </label>
+
+                {metaInfo?.isOos && (
+                  <span className="rounded bg-emerald-50 border border-emerald-300 text-emerald-900 px-2.5 py-1 font-extrabold">
+                    ✓ کشف روی Train ({metaInfo.trainGames} بازی) · تست کور OOS روی ۲۰۲۶-۲۷ ({metaInfo.oosGames} بازی)
+                  </span>
+                )}
+              </div>
 
               {metaInfo && (
                 <span dir="ltr" className="font-mono text-emerald-700 font-bold">
@@ -688,11 +729,11 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
                 <thead className="bg-slate-100 border-b border-slate-200 text-slate-700 font-extrabold text-[11px]">
                   <tr>
                     <th className="px-2.5 py-2 w-10">#</th>
-                    <th className="px-2.5 py-2">خانواده ستون آغازین و ترتیب اولویت ستون‌ها</th>
-                    <th className="px-2 py-2 text-center whitespace-nowrap">{hdrW1}</th>
-                    <th className="px-2 py-2 text-center whitespace-nowrap">{hdrW2}</th>
-                    <th className="px-2 py-2 text-center whitespace-nowrap">{hdrW3}</th>
-                    <th className="px-2 py-2 text-center whitespace-nowrap">{hdrW4}</th>
+                    <th className="px-2.5 py-2">خانواده ستون آغازین، قید AR..AZ/استادیوم و ترتیب اولویت</th>
+                    <th className="px-2 py-2 text-center whitespace-nowrap">{optHdrW1}</th>
+                    <th className="px-2 py-2 text-center whitespace-nowrap">{optHdrW2}</th>
+                    <th className="px-2 py-2 text-center whitespace-nowrap">{optHdrW3}</th>
+                    <th className="px-2 py-2 text-center whitespace-nowrap">{optHdrW4}</th>
                     <th className="px-2 py-2 text-center whitespace-nowrap">خلوص همزادها</th>
                     <th className="px-2.5 py-2 text-center whitespace-nowrap">
                       ذخیره در اسلات‌های {timeframe} (🔒 پایه ۱ / کشف ۱ / کشف ۲ / جدید)
@@ -748,6 +789,22 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
                                 className={`rounded border px-1.5 py-0.2 text-[10px] font-extrabold ${famCls}`}
                               >
                                 {cand.lead_family_label}
+                              </span>
+                            )}
+                            {cand.early_matchup_cols && cand.early_matchup_cols.length > 0 && (
+                              <span
+                                dir="ltr"
+                                className="rounded bg-sky-100 border border-sky-300 text-sky-950 px-1.5 py-0.2 font-mono text-[10px] font-extrabold"
+                              >
+                                Matchup: {cand.early_matchup_cols.join('+')}
+                              </span>
+                            )}
+                            {cand.early_arena_cols && cand.early_arena_cols.length > 0 && (
+                              <span
+                                dir="ltr"
+                                className="rounded bg-rose-100 border border-rose-300 text-rose-950 px-1.5 py-0.2 font-mono text-[10px] font-extrabold"
+                              >
+                                Arena: {cand.early_arena_cols.join('+')}
                               </span>
                             )}
                             {inBase1 && (

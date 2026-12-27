@@ -421,7 +421,8 @@ class OptimizerRequest(BaseModel):
     min_samples: int = 5
     max_steps: int = 6
     require_day_first: bool = False
-    target_window: str = "composite"
+    enforce_matchup_early: bool = True
+    target_window: str = "train_2022_26"
     timeframe: str = "FULL_NAME"
     gematria_mode: Optional[str] = None
 
@@ -511,6 +512,15 @@ class SheetsSyncRequest(BaseModel):
     spreadsheet_url: Optional[str] = None
     fullname_tab: Optional[str] = None
     tricode_tab: Optional[str] = None
+
+
+class SignalGatesConfigRequest(BaseModel):
+    quality_gate_enabled: Optional[bool] = None
+    require_3of3: Optional[bool] = None
+    min_purity_pct: Optional[float] = None
+    mismatch_veto_enabled: Optional[bool] = None
+    mismatch_min_team_games: Optional[int] = None
+    mismatch_threshold_pct: Optional[float] = None
 
 
 def create_app(data_dir: Optional[Path] = None) -> FastAPI:
@@ -906,6 +916,23 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return {
             **res,
             "price_sync": results_updater.get_status(),
+        }
+
+    # ---- Smart NO_TRADE & Pre-Game MISMATCH_VETO Configurable Gate Endpoints ----
+    @app.get("/api/gates/config")
+    def api_get_signal_gates_config() -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "gates_config": storage.load_signal_gates_config(),
+        }
+
+    @app.post("/api/gates/config")
+    def api_save_signal_gates_config(payload: SignalGatesConfigRequest) -> Dict[str, Any]:
+        patch = payload.model_dump(exclude_unset=True)
+        updated = storage.save_signal_gates_config(patch)
+        return {
+            "ok": True,
+            "gates_config": updated,
         }
 
     # ---- 30-Team Locked Reference & Gematria Audit Endpoint ----
@@ -1635,6 +1662,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             timeframe=mode,
             reference_chains=chains_state["chains"],
             consensus_sizing_enabled=payload.consensus_sizing_enabled,
+            gates_config=storage.load_signal_gates_config(),
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -1686,6 +1714,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             reference_chains=chains_state["chains"],
             ensemble_id=ens_id,
             consensus_sizing_enabled=payload.consensus_sizing_enabled,
+            gates_config=storage.load_signal_gates_config(),
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 
@@ -1735,6 +1764,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             timeframe=mode,
             ensemble_id=ens_id,
             reference_chains=chains_state["chains"],
+            gates_config=storage.load_signal_gates_config(),
         )
         return {"ok": True, "profile_id": prof["id"], "chain_name": target_chain["name"], **res}
 
@@ -1760,6 +1790,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             require_day_first=payload.require_day_first,
             target_window=payload.target_window,
             timeframe=mode,
+            enforce_matchup_early=payload.enforce_matchup_early,
         )
         return {"ok": True, "profile_id": prof["id"], **res}
 

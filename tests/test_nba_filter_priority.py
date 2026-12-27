@@ -1150,3 +1150,211 @@ def test_113col_5season_sheets_sync_windows_and_locked_base1(
         assert eval_ens["formula_consensus"]["formulas"][0]["chain_id"] == "nba-fullname-base-1"
         assert "Ruler_Sync" in eval_ens["formula_consensus"]["formulas"][0]["name"]
 
+
+def test_leak_free_pregame_winpct_diff_and_signal_gates(tmp_path: Path) -> None:
+    import datetime as dt
+    import openpyxl
+
+    from backend.ingestion import rows_to_parquet
+    from backend.nba_astro_builder import NBAScheduledGameInput, build_94col_dataset_for_games
+    from backend.nba_autopsy_gates import (
+        ARENA_POLARITY_REQUIRED_COLS,
+        TEAM_MATCHUP_REQUIRED_COLS,
+        evaluate_signal_gates,
+    )
+    from backend.schema import COLUMNS_94
+    from backend.smart_narrowing import SmartNarrowingEngine
+
+    assert len(COLUMNS_94) == 94
+
+    # 1. Direct unit verification of Smart NO_TRADE & MISMATCH_VETO gate rules
+    pg_strong_home = {
+        "home_games": 6,
+        "away_games": 6,
+        "home_record": "5-1",
+        "away_record": "1-5",
+        "home_win_pct": 83.33,
+        "away_win_pct": 16.67,
+        "win_pct_diff": 66.66,
+    }
+    # Upset bet on weak Away (`DOWN`) against +66.66% stronger Home -> MISMATCH_VETO
+    g_veto = evaluate_signal_gates("DOWN", is_3of3=True, confidence_pct=75.0, pregame_info=pg_strong_home)
+    assert g_veto["signal_status"] == "NO_TRADE"
+    assert g_veto["is_actionable"] is False
+    assert g_veto["is_mismatch_veto"] is True
+    assert g_veto["primary_reason"] == "MISMATCH_VETO"
+
+    # Pro-stronger bet on Home (`UP`) with 3/3 and 75% purity -> ACTIONABLE
+    g_act = evaluate_signal_gates("UP", is_3of3=True, confidence_pct=75.0, pregame_info=pg_strong_home)
+    assert g_act["signal_status"] == "ACTIONABLE"
+    assert g_act["is_actionable"] is True
+    assert g_act["is_mismatch_veto"] is False
+
+    # Weak 2/3 consensus -> NO_TRADE (WEAK_2OF3)
+    g_w2 = evaluate_signal_gates("UP", is_3of3=False, confidence_pct=75.0, pregame_info=pg_strong_home)
+    assert g_w2["signal_status"] == "NO_TRADE"
+    assert g_w2["is_weak_2of3"] is True
+
+    # Low purity (< 62%) -> NO_TRADE (LOW_PURITY)
+    g_lp = evaluate_signal_gates("UP", is_3of3=True, confidence_pct=60.0, pregame_info=pg_strong_home)
+    assert g_lp["signal_status"] == "NO_TRADE"
+    assert g_lp["is_low_purity"] is True
+
+    # Early season (< 5 games played) must NEVER trigger MISMATCH_VETO
+    pg_early = {**pg_strong_home, "home_games": 4, "away_games": 6}
+    g_early = evaluate_signal_gates("DOWN", is_3of3=True, confidence_pct=75.0, pregame_info=pg_early)
+    assert g_early["is_actionable"] is True
+    assert g_early["is_mismatch_veto"] is False
+
+    # 2. Intra-season zero-leakage & season-boundary reset check
+    games = []
+    # 5 prior dates in 2025-26 where BOS wins every game (5-0) and DET loses every game (0-5)
+    for i in range(5):
+        d_cur = dt.date(2025, 10, 25) + dt.timedelta(days=i * 2)
+        games.append(
+            NBAScheduledGameInput(
+                game_id=f"002250010{i}",
+                home_tricode="BOS",
+                away_tricode="NYK",
+                start_time_utc=dt.datetime(d_cur.year, d_cur.month, d_cur.day, 23, 30, tzinfo=dt.timezone.utc),
+                game_date_et=d_cur,
+                game_status=3,
+                home_score=118,
+                away_score=102,
+            )
+        )
+        games.append(
+            NBAScheduledGameInput(
+                game_id=f"002250020{i}",
+                home_tricode="CLE",
+                away_tricode="DET",
+                start_time_utc=dt.datetime(d_cur.year, d_cur.month, d_cur.day, 23, 0, tzinfo=dt.timezone.utc),
+                game_date_et=d_cur,
+                game_status=3,
+                home_score=115,
+                away_score=99,
+            )
+        )
+
+    # Same-night pair on 2025-11-15: BOS vs DET AND BOS vs MIA (testing zero same-night leakage)
+    games.append(
+        NBAScheduledGameInput(
+            game_id="0022500301",
+            home_tricode="BOS",
+            away_tricode="DET",
+            start_time_utc=dt.datetime(2025, 11, 15, 22, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2025, 11, 15),
+            game_status=3,
+            home_score=124,
+            away_score=100,
+        )
+    )
+    games.append(
+        NBAScheduledGameInput(
+            game_id="0022500302",
+            home_tricode="MIA",
+            away_tricode="BOS",
+            start_time_utc=dt.datetime(2025, 11, 16, 1, 0, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2025, 11, 15),
+            game_status=3,
+            home_score=101,
+            away_score=112,
+        )
+    )
+    # New season 2026-27 opener on 2026-10-22: BOS and DET records MUST reset to 0-0!
+    games.append(
+        NBAScheduledGameInput(
+            game_id="0022600001",
+            home_tricode="BOS",
+            away_tricode="DET",
+            start_time_utc=dt.datetime(2026, 10, 22, 23, 30, tzinfo=dt.timezone.utc),
+            game_date_et=dt.date(2026, 10, 22),
+            game_status=3,
+            home_score=114,
+            away_score=106,
+        )
+    )
+
+    rows_tr, meta_tr = build_94col_dataset_for_games(games, mode="TRICODE")
+    pq_tr = tmp_path / "nba_tricode.parquet"
+    rows_to_parquet(rows_tr, pq_tr, source_label="test_pregame", game_meta_list=meta_tr)
+
+    smart = SmartNarrowingEngine()
+    idx_ds = smart._get_indexed("nba_tricode", pq_tr, timeframe="TRICODE")
+
+    pos_301 = idx_ds.game_id_to_pos["0022500301"]
+    pos_302 = idx_ds.game_id_to_pos["0022500302"]
+    pg_301 = idx_ds.pregame_records[pos_301]
+    pg_302 = idx_ds.pregame_records[pos_302]
+
+    # Before 2025-11-15: BOS is 5-0 (100.0%), DET is 0-5 (0.0%), diff = +100.0, and same-night game 301 does NOT leak into 302!
+    assert pg_301["home_record"] == "5-0"
+    assert pg_301["away_record"] == "0-5"
+    assert pg_301["win_pct_diff"] == 100.0
+    assert pg_301["both_min5_games"] is True
+    assert pg_302["away_record"] == "5-0"
+
+    # On 2026-10-22 (new season 2026-27): BOS and DET must reset strictly to 0-0
+    pos_new_season = idx_ds.game_id_to_pos["0022600001"]
+    pg_new = idx_ds.pregame_records[pos_new_season]
+    assert pg_new["season"] == "2026-27"
+    assert pg_new["home_record"] == "0-0"
+    assert pg_new["away_record"] == "0-0"
+    assert pg_new["both_min5_games"] is False
+
+    # 3. Also test OOS Optimizer early AR..AZ + Arena Polarity constraint & 5-sheet export via FastAPI TestClient
+    rows_fn, meta_fn = build_94col_dataset_for_games(games, mode="FULL_NAME")
+    app = create_app(data_dir=tmp_path)
+    rows_to_parquet(rows_fn, tmp_path / "nba_fullname.parquet", source_label="test_fn", game_meta_list=meta_fn)
+    rows_to_parquet(rows_tr, tmp_path / "nba_tricode.parquet", source_label="test_tr", game_meta_list=meta_tr)
+
+    with TestClient(app) as client:
+        g_cfg0 = client.get("/api/gates/config").json()
+        assert g_cfg0["ok"] is True
+        assert g_cfg0["gates_config"]["min_purity_pct"] == 62.0
+        assert g_cfg0["gates_config"]["mismatch_threshold_pct"] == 20.0
+
+        g_cfg1 = client.post(
+            "/api/gates/config",
+            json={"min_purity_pct": 65.0, "mismatch_threshold_pct": 25.0},
+        ).json()
+        assert g_cfg1["ok"] is True
+        assert g_cfg1["gates_config"]["min_purity_pct"] == 65.0
+        assert g_cfg1["gates_config"]["mismatch_threshold_pct"] == 25.0
+
+        opt_res = client.post(
+            "/api/optimizer/optimize",
+            json={
+                "timeframe": "TRICODE",
+                "min_samples": 2,
+                "max_steps": 4,
+                "require_day_first": False,
+                "enforce_matchup_early": True,
+                "target_window": "train_2022_26",
+            },
+        ).json()
+        assert opt_res["ok"] is True
+        assert opt_res["is_oos_discovery"] is True
+        assert opt_res["enforce_matchup_early"] is True
+        assert len(opt_res["chains"]) > 0
+        for cand in opt_res["chains"]:
+            first3 = {s["col_key"] for s in cand["steps"][:3]}
+            assert bool(first3 & TEAM_MATCHUP_REQUIRED_COLS), f"Missing AR..AZ in steps[:3]: {first3}"
+            assert bool(first3 & ARENA_POLARITY_REQUIRED_COLS), f"Missing Arena Polarity in steps[:3]: {first3}"
+
+        rep = client.get("/api/nba/analytics-report?window=all").json()
+        assert rep["ok"] is True
+        assert "actionable" in rep["head_to_head"]["tricode"]
+        assert "no_trade" in rep["head_to_head"]["tricode"]
+        assert rep["loss_autopsy"] is not None
+        assert "pattern1_all_5seasons" in rep["loss_autopsy"]
+        assert "pattern2_same_night_clone_trap" in rep["loss_autopsy"]
+        assert "pattern3_regimes_5seasons" in rep["loss_autopsy"]
+        assert "pattern4_all_5seasons" in rep["loss_autopsy"]
+
+        xlsx_resp = client.get("/api/reports/export.xlsx?window=all")
+        assert xlsx_resp.status_code == 200
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_resp.content))
+        assert "Loss_Autopsy_5Season" in wb.sheetnames
+
+

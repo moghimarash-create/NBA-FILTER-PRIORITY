@@ -240,15 +240,19 @@ export const AutoRunTab: React.FC<Props> = ({
               <span className="rounded bg-slate-900 text-amber-300 px-2 py-0.5 font-mono font-extrabold ltr-num">
                 {nightlyBoard.summary.total_games} بازی در شب
               </span>
-              <span className="rounded bg-orange-100 border border-orange-300 text-orange-950 px-2 py-0.5 font-mono font-bold ltr-num">
-                FULL 3/3: {nightlyBoard.summary.fullname_3of3_count ?? 0}
+              <span className="rounded bg-emerald-600 text-white px-2 py-0.5 font-mono font-extrabold ltr-num">
+                ✅ FN خالص: {nightlyBoard.summary.fullname_actionable_count ?? nightlyBoard.summary.fullname_3of3_count ?? 0} | TRI خالص:{' '}
+                {nightlyBoard.summary.tricode_actionable_count ?? nightlyBoard.summary.tricode_3of3_count ?? 0}
               </span>
-              <span className="rounded bg-indigo-100 border border-indigo-300 text-indigo-950 px-2 py-0.5 font-mono font-bold ltr-num">
-                TRI 3/3: {nightlyBoard.summary.tricode_3of3_count ?? 0}
+              <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-2 py-0.5 font-mono font-extrabold ltr-num">
+                قفل دوتایی خالص ★: {nightlyBoard.summary.dual_actionable_count ?? nightlyBoard.summary.dual_3of3_lock_count ?? 0}
               </span>
-              <span className="rounded bg-emerald-100 border border-emerald-300 text-emerald-950 px-2 py-0.5 font-mono font-extrabold ltr-num">
-                قفل ۳/۳ دوتایی ★: {nightlyBoard.summary.dual_3of3_lock_count ?? 0}
-              </span>
+              {((nightlyBoard.summary.fullname_no_trade_count ?? 0) > 0 ||
+                (nightlyBoard.summary.tricode_no_trade_count ?? 0) > 0) && (
+                <span className="rounded bg-rose-50 border border-rose-300 text-rose-900 px-2 py-0.5 font-mono font-bold ltr-num">
+                  ⛔ NO_TRADE (FN:{nightlyBoard.summary.fullname_no_trade_count ?? 0} / TRI:{nightlyBoard.summary.tricode_no_trade_count ?? 0})
+                </span>
+              )}
             </>
           ) : null
         }
@@ -265,22 +269,42 @@ export const AutoRunTab: React.FC<Props> = ({
         }
         bodyClassName="p-3.5 border-t border-slate-200/80 space-y-3"
       >
-        {/* Highlighted Suggested Nightly Combo Baskets from 3/3 Games */}
+        {/* Highlighted Suggested Nightly Combo Baskets from Actionable 3/3 Games */}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900">
               <Sparkles className="h-4 w-4 text-amber-500" />
-              <span>سبد پیشنهادی کمبوی شب منحصراً از بازی‌های دارای توافق کامل ۳/۳ ★:</span>
+              <span>
+                سبد پیشنهادی کمبوی شب منحصراً از سیگنال‌های خالص قابل معامله (Actionable ۳/۳ ★ بدون وتوی قدرت فصل):
+              </span>
             </div>
 
             <div className="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-[11px]">
               {(
                 [
-                  ['FULL_NAME', `🏀 کمبوی FULL_NAME (${nightlyBoard?.summary.fullname_3of3_count ?? 0})`],
-                  ['TRICODE', `🔤 کمبوی TRICODE (${nightlyBoard?.summary.tricode_3of3_count ?? 0})`],
+                  [
+                    'FULL_NAME',
+                    `🏀 کمبوی خالص FULL_NAME (${
+                      nightlyBoard?.combo_baskets?.FULL_NAME?.candidates_3of3?.length ??
+                      nightlyBoard?.summary.fullname_actionable_count ??
+                      0
+                    })`,
+                  ],
+                  [
+                    'TRICODE',
+                    `🔤 کمبوی خالص TRICODE (${
+                      nightlyBoard?.combo_baskets?.TRICODE?.candidates_3of3?.length ??
+                      nightlyBoard?.summary.tricode_actionable_count ??
+                      0
+                    })`,
+                  ],
                   [
                     'DUAL_3OF3',
-                    `★ کمبوی قفل ۳/۳ دوتایی (${nightlyBoard?.summary.dual_3of3_lock_count ?? 0})`,
+                    `★ کمبوی خالص قفل دوتایی (${
+                      nightlyBoard?.combo_baskets?.DUAL_3OF3?.candidates_3of3?.length ??
+                      nightlyBoard?.summary.dual_actionable_count ??
+                      0
+                    })`,
                   ],
                 ] as const
               ).map(([modeKey, label]) => (
@@ -322,13 +346,13 @@ export const AutoRunTab: React.FC<Props> = ({
             <thead className="bg-slate-100 border-b border-slate-200 text-slate-700 font-extrabold text-[11px]">
               <tr>
                 <th className="px-2.5 py-2">ساعت شروع</th>
-                <th className="px-2.5 py-2">مسابقه (AWAY @ HOME)</th>
+                <th className="px-2.5 py-2">مسابقه و رکورد فصل پیش از بازی</th>
                 <th className="px-2.5 py-2">استادیوم میزبان و افق (ASC/MC)</th>
                 <th className="px-2.5 py-2 text-center bg-orange-50/80 text-orange-950">
-                  نام کامل FULL_NAME (DEG1/2/3 · رأی)
+                  نام کامل FULL_NAME (رأی · گیت NO_TRADE)
                 </th>
                 <th className="px-2.5 py-2 text-center bg-indigo-50/80 text-indigo-950">
-                  کد ۳حرفی TRICODE (DEG1/2/3 · رأی)
+                  کد ۳حرفی TRICODE (رأی · گیت NO_TRADE)
                 </th>
                 <th className="px-2.5 py-2 text-center">مقایسه دو حالت</th>
                 <th className="px-2.5 py-2 text-center">نتیجه رسمی NBA</th>
@@ -346,13 +370,14 @@ export const AutoRunTab: React.FC<Props> = ({
                   const isSelected = g.game_id === effectiveSelectedGameId;
                   const fn = g.full_name;
                   const tr = g.tricode;
+                  const pg = g.pregame;
                   return (
                     <tr
                       key={g.game_id}
                       data-testid={`nightly-game-row-${g.game_id}`}
                       onClick={() => onSelectTargetGame(g.date, g.game_id)}
                       className={`cursor-pointer transition-colors ${
-                        g.dual_3of3_lock
+                        g.dual_actionable || g.dual_3of3_lock
                           ? isSelected
                             ? 'bg-amber-100/90 ring-1 ring-inset ring-amber-400'
                             : 'bg-amber-50/55 hover:bg-amber-100/60'
@@ -382,6 +407,14 @@ export const AutoRunTab: React.FC<Props> = ({
                         <div className="text-[10px] text-slate-500" dir="ltr">
                           {g.away_full_name} @ {g.home_full_name}
                         </div>
+                        {pg && (
+                          <div className="font-mono text-[10px] text-slate-700 mt-0.5" dir="ltr">
+                            Rec: {g.away_tricode} {pg.away_record} @ {g.home_tricode} {pg.home_record}
+                            {pg.win_pct_diff !== null
+                              ? ` (Δ${pg.win_pct_diff >= 0 ? '+' : ''}${pg.win_pct_diff.toFixed(1)}%)`
+                              : ''}
+                          </div>
+                        )}
                       </td>
 
                       <td className="px-2.5 py-2 whitespace-nowrap">
@@ -416,6 +449,23 @@ export const AutoRunTab: React.FC<Props> = ({
                                 {fn.confidence_pct}%
                               </span>
                             </div>
+                            {fn.signal_gate && (
+                              <span
+                                className={`rounded px-1.5 py-0.2 text-[10px] font-extrabold ${
+                                  fn.signal_gate.is_actionable
+                                    ? 'bg-emerald-100 border border-emerald-400 text-emerald-900'
+                                    : fn.signal_gate.is_mismatch_veto
+                                    ? 'bg-rose-100 border border-rose-400 text-rose-900'
+                                    : 'bg-slate-100 border border-slate-300 text-slate-600'
+                                }`}
+                              >
+                                {fn.signal_gate.is_actionable
+                                  ? '✅ سیگنال خالص'
+                                  : fn.signal_gate.is_mismatch_veto
+                                  ? '⛔ MISMATCH_VETO'
+                                  : '⏸️ NO_TRADE'}
+                              </span>
+                            )}
                             <div dir="ltr" className="font-mono text-[10px] text-orange-900">
                               DEG: {fn.deg1}° / {fn.deg2}° / {fn.deg3}°
                             </div>
@@ -447,6 +497,23 @@ export const AutoRunTab: React.FC<Props> = ({
                                 {tr.confidence_pct}%
                               </span>
                             </div>
+                            {tr.signal_gate && (
+                              <span
+                                className={`rounded px-1.5 py-0.2 text-[10px] font-extrabold ${
+                                  tr.signal_gate.is_actionable
+                                    ? 'bg-emerald-100 border border-emerald-400 text-emerald-900'
+                                    : tr.signal_gate.is_mismatch_veto
+                                    ? 'bg-rose-100 border border-rose-400 text-rose-900'
+                                    : 'bg-slate-100 border border-slate-300 text-slate-600'
+                                }`}
+                              >
+                                {tr.signal_gate.is_actionable
+                                  ? '✅ سیگنال خالص'
+                                  : tr.signal_gate.is_mismatch_veto
+                                  ? '⛔ MISMATCH_VETO'
+                                  : '⏸️ NO_TRADE'}
+                              </span>
+                            )}
                             <div dir="ltr" className="font-mono text-[10px] text-indigo-900">
                               DEG: {tr.deg1}° / {tr.deg2}° / {tr.deg3}°
                             </div>
@@ -458,9 +525,13 @@ export const AutoRunTab: React.FC<Props> = ({
 
                       {/* Cross-Mode Consensus */}
                       <td className="px-2.5 py-2 text-center whitespace-nowrap">
-                        {g.dual_3of3_lock ? (
+                        {g.dual_actionable ? (
                           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 text-white px-2.5 py-0.5 text-[10px] font-extrabold shadow-2xs">
-                            ★ قفل ۳/۳ دوتایی
+                            ★ قفل خالص دوتایی
+                          </span>
+                        ) : g.dual_3of3_lock ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-300 text-slate-950 px-2.5 py-0.5 text-[10px] font-extrabold">
+                            ★ ۳/۳ دوتایی (فیلتر گیت)
                           </span>
                         ) : g.modes_agree ? (
                           <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-300 text-emerald-900 px-2 py-0.5 text-[10px] font-bold">
@@ -560,6 +631,20 @@ export const AutoRunTab: React.FC<Props> = ({
               <span dir="ltr" className="font-mono font-bold text-slate-700">
                 ({data.win_rate_pct}%)
               </span>
+              {data.signal_gate && (
+                <span
+                  data-testid="tab2-target-gate-badge"
+                  className={`rounded border px-2 py-0.5 text-[11px] font-extrabold ${
+                    data.signal_gate.is_actionable
+                      ? 'bg-emerald-100 border-emerald-400 text-emerald-950'
+                      : data.signal_gate.is_mismatch_veto
+                      ? 'bg-rose-100 border-rose-400 text-rose-950'
+                      : 'bg-amber-100 border-amber-300 text-amber-950'
+                  }`}
+                >
+                  {data.signal_gate.badge_fa}
+                </span>
+              )}
             </>
           )}
         </div>

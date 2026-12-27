@@ -134,6 +134,7 @@ class StorageManager:
         self.data_dir = data_dir or resolve_data_dir()
         self.datasets_dir = self.data_dir / "datasets"
         self.sheets_config_file = self.data_dir / "sheets_config.json"
+        self.gates_config_file = self.data_dir / "signal_gates_config.json"
         self.profiles_file = self.data_dir / "profiles.json"
         self.formulas_file = self.data_dir / "saved_formulas.json"
         self.chains_file = self.data_dir / "priority_chains.json"
@@ -156,12 +157,18 @@ class StorageManager:
         return self.datasets_dir / f"{safe_id}.parquet"
 
     def ensure_initialized(self) -> None:
+        from .nba_autopsy_gates import DEFAULT_SIGNAL_GATES_CONFIG
+
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
 
         # Clean initial boot for /app/data/sheets_config.json: empty spreadsheet_url and auto_sync_sheets = False
         if not self.sheets_config_file.exists():
             self._write_json_atomic(self.sheets_config_file, copy.deepcopy(DEFAULT_SHEETS_CONFIG))
+
+        # Persistent Smart NO_TRADE & MISMATCH_VETO gate configuration (`/app/data/signal_gates_config.json`)
+        if not self.gates_config_file.exists():
+            self._write_json_atomic(self.gates_config_file, copy.deepcopy(DEFAULT_SIGNAL_GATES_CONFIG))
 
         # Clean initial boot: empty Google Sheet URL, auto_sync_sheets = False, both FULL_NAME and TRICODE profiles registered
         if not self.profiles_file.exists():
@@ -368,6 +375,29 @@ class StorageManager:
         cfg["last_sync_source"] = source
         self._write_json_atomic(self.sheets_config_file, cfg)
         return cfg
+
+    # ---- Persistent Smart NO_TRADE & MISMATCH_VETO Config (`/app/data/signal_gates_config.json`) ----
+    def load_signal_gates_config(self) -> Dict[str, Any]:
+        from .nba_autopsy_gates import normalize_signal_gates_config
+
+        self.ensure_initialized()
+        try:
+            with open(self.gates_config_file, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                raw = {}
+        except Exception:
+            raw = {}
+        return normalize_signal_gates_config(raw)
+
+    def save_signal_gates_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        from .nba_autopsy_gates import normalize_signal_gates_config
+
+        cur = self.load_signal_gates_config()
+        merged = {**cur, **(patch or {})}
+        normalized = normalize_signal_gates_config(merged)
+        self._write_json_atomic(self.gates_config_file, normalized)
+        return normalized
 
     # ---- Profiles ----
     def load_profiles_state(self) -> Dict[str, Any]:

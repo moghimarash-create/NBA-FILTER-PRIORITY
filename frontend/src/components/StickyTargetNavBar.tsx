@@ -456,6 +456,42 @@ export const StickyTargetNavBar: React.FC<Props> = ({
                 : `LOSS ✗ (${liveAuto.actual_dir})`}
             </span>
 
+            {liveAuto.signal_gate && (
+              <span
+                data-testid="sticky-signal-gate-badge"
+                className={`rounded px-2 py-0.5 text-[10px] font-sans font-extrabold border ${
+                  liveAuto.signal_gate.is_actionable
+                    ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/60'
+                    : liveAuto.signal_gate.is_mismatch_veto
+                    ? 'bg-rose-600/35 text-rose-100 border-rose-400/70'
+                    : 'bg-amber-500/25 text-amber-200 border-amber-400/60'
+                }`}
+              >
+                {liveAuto.signal_gate.badge_fa}
+              </span>
+            )}
+
+            {liveAuto.pregame_team_strength && (
+              <span
+                dir="ltr"
+                data-testid="sticky-pregame-record-badge"
+                className="rounded bg-slate-800 border border-slate-700 px-2 py-0.5 text-[10px] font-mono font-bold text-slate-200"
+                title="رکورد فصل جاری دو تیم پیش از این مسابقه (Game_Date_ET < Target درون همین فصل)"
+              >
+                Pre-Game: {awayTri} {liveAuto.pregame_team_strength.away_record}
+                {liveAuto.pregame_team_strength.away_win_pct !== null
+                  ? ` (${liveAuto.pregame_team_strength.away_win_pct.toFixed(0)}%)`
+                  : ''}{' '}
+                @ {homeTri} {liveAuto.pregame_team_strength.home_record}
+                {liveAuto.pregame_team_strength.home_win_pct !== null
+                  ? ` (${liveAuto.pregame_team_strength.home_win_pct.toFixed(0)}%)`
+                  : ''}
+                {liveAuto.pregame_team_strength.win_pct_diff !== null
+                  ? ` · Δ${liveAuto.pregame_team_strength.win_pct_diff >= 0 ? '+' : ''}${liveAuto.pregame_team_strength.win_pct_diff.toFixed(1)}%`
+                  : ''}
+              </span>
+            )}
+
             {liveAuto.formula_consensus && (
               <FormulaConsensusBadge
                 consensus={liveAuto.formula_consensus}

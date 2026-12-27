@@ -37,7 +37,7 @@ interface Props {
   onJumpToManualWithGame: (date: string, gameId?: string) => void;
 }
 
-type TierFilter = 'ALL' | '3/3' | '2/3';
+type TierFilter = 'ALL' | 'ACTIONABLE' | 'NO_TRADE' | '3/3' | '2/3';
 
 export const WeeklyScheduleTab: React.FC<Props> = ({
   profileId,
@@ -95,6 +95,8 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
   const summary = data?.summary;
   const tier3 = summary?.tier_3of3;
   const tier2 = summary?.tier_2of3;
+  const actSig = summary?.actionable_signals;
+  const ntSig = summary?.no_trade_signals;
   const monthly = data?.monthly_breakdown || [];
   const pendingCount = summary?.pending_games ?? summary?.pending_days ?? 0;
 
@@ -112,12 +114,15 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
     { id: '14d', label: '۱۴ روز اخیر' },
     { id: '30d', label: '۳۰ روز اخیر' },
     { id: '90d', label: '۹۰ روز اخیر' },
+    { id: 'train_2022_26', label: '۴ فصل Train ۲۲-۲۶' },
     { id: 'season_2026_27', label: 'فصل جاری ۲۰۲۶-۲۷' },
     { id: 'all', label: 'کل ۵ فصل' },
   ];
 
   const matchesTierFilter = (d: WeeklyDayItem): boolean => {
     if (tierFilter === 'ALL') return true;
+    if (tierFilter === 'ACTIONABLE') return Boolean(d.signal_gate ? d.signal_gate.is_actionable : d.is_unanimous_3of3);
+    if (tierFilter === 'NO_TRADE') return Boolean(d.signal_gate ? !d.signal_gate.is_actionable : !d.is_unanimous_3of3);
     if (tierFilter === '3/3') return Boolean(d.is_unanimous_3of3 || d.consensus_tier === '3/3');
     return !d.is_unanimous_3of3 && d.consensus_tier !== '3/3';
   };
@@ -161,6 +166,11 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
               </span>
             ) : (
               <>
+                {(wk.actionable_games ?? 0) > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-emerald-600 text-white font-mono text-[11px] font-extrabold">
+                    ✅ خالص: {wk.actionable_wins}/{wk.actionable_games} ({wk.actionable_win_rate_pct}%)
+                  </span>
+                )}
                 <span
                   className={`px-2.5 py-0.5 rounded font-mono font-extrabold ${
                     (wr || 0) >= 70
@@ -177,9 +187,9 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                     3/3 ★: {wk.wins_3of3}/{wk.games_3of3} ({wk.win_rate_3of3_pct}%)
                   </span>
                 )}
-                {(wk.games_2of3 ?? 0) > 0 && (
-                  <span className="px-2 py-0.5 rounded bg-sky-50 text-sky-900 border border-sky-200 font-mono text-[11px] font-bold">
-                    2/3: {wk.wins_2of3}/{wk.games_2of3} ({wk.win_rate_2of3_pct}%)
+                {(wk.no_trade_games ?? 0) > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-900 border border-rose-200 font-mono text-[11px] font-bold">
+                    ⛔ NO_TRADE: {wk.no_trade_games}
                   </span>
                 )}
               </>
@@ -192,10 +202,10 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
             <thead className="bg-slate-50/70 border-b border-slate-100 text-slate-500 text-[10px] font-bold">
               <tr>
                 <th className="px-3 py-2">تاریخ و ساعت (کلیک = کالبدشکافی همزادها)</th>
-                <th className="px-2.5 py-2">مسابقه (AWAY @ HOME)</th>
+                <th className="px-2.5 py-2">مسابقه و رکورد فصل پیش از بازی</th>
                 <th className="px-2.5 py-2">استادیوم و DEG1/2/3</th>
                 <th className="px-2.5 py-2 text-center">پیش‌بینی</th>
-                <th className="px-2.5 py-2 text-center">سطح توافق</th>
+                <th className="px-2.5 py-2 text-center">توافق و گیت NO_TRADE</th>
                 <th className="px-2.5 py-2 text-center">امتیاز نهایی (A-H)</th>
                 <th className="px-2.5 py-2 text-center">نتیجه</th>
                 <th className="px-2.5 py-2 text-center">همزادها (UP/DN)</th>
@@ -209,6 +219,8 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                 const isExpanded = expandedGameKey === key;
                 const detail = drillCache[key];
                 const is3of3 = Boolean(d.is_unanimous_3of3 || d.consensus_tier === '3/3');
+                const gate = d.signal_gate;
+                const pg = d.pregame;
                 const away = d.away_score ?? d.open_price;
                 const home = d.home_score ?? d.close_price;
 
@@ -219,8 +231,10 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                       className={`cursor-pointer transition-colors ${
                         isExpanded
                           ? 'bg-orange-50/80'
+                          : gate?.is_actionable
+                          ? 'bg-emerald-50/30 hover:bg-emerald-50/65'
                           : is3of3
-                          ? 'bg-amber-50/30 hover:bg-amber-50/70'
+                          ? 'bg-amber-50/25 hover:bg-amber-50/60'
                           : 'hover:bg-slate-50'
                       }`}
                     >
@@ -243,6 +257,14 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                         <div className="text-[10px] text-slate-500">
                           {d.away_full_name} @ {d.home_full_name}
                         </div>
+                        {pg && (
+                          <div className="font-mono text-[10px] text-slate-700">
+                            {d.away_tricode} {pg.away_record} @ {d.home_tricode} {pg.home_record}
+                            {pg.win_pct_diff !== null
+                              ? ` (Δ${pg.win_pct_diff >= 0 ? '+' : ''}${pg.win_pct_diff.toFixed(1)}%)`
+                              : ''}
+                          </div>
+                        )}
                       </td>
 
                       <td className="px-2.5 py-2 whitespace-nowrap">
@@ -266,15 +288,34 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
                       </td>
 
                       <td className="px-2.5 py-2 text-center whitespace-nowrap">
-                        <span
-                          className={`rounded px-2 py-0.5 font-mono text-[10px] font-extrabold ${
-                            is3of3
-                              ? 'bg-amber-300 text-slate-950'
-                              : 'bg-slate-200 text-slate-700'
-                          }`}
-                        >
-                          {is3of3 ? '3/3 ★ کامل' : `2/3 (${d.vote_label || 'اکثریت'})`}
-                        </span>
+                        <div className="inline-flex flex-col items-center gap-0.5">
+                          <span
+                            className={`rounded px-2 py-0.5 font-mono text-[10px] font-extrabold ${
+                              is3of3
+                                ? 'bg-amber-300 text-slate-950'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {is3of3 ? '3/3 ★ کامل' : `2/3 (${d.vote_label || 'اکثریت'})`}
+                          </span>
+                          {gate && (
+                            <span
+                              className={`rounded px-1.5 py-0.2 text-[10px] font-extrabold ${
+                                gate.is_actionable
+                                  ? 'bg-emerald-100 border border-emerald-400 text-emerald-900'
+                                  : gate.is_mismatch_veto
+                                  ? 'bg-rose-100 border border-rose-400 text-rose-900'
+                                  : 'bg-slate-100 border border-slate-300 text-slate-600'
+                              }`}
+                            >
+                              {gate.is_actionable
+                                ? '✅ Actionable'
+                                : gate.is_mismatch_veto
+                                ? '⛔ MISMATCH_VETO'
+                                : '⏸️ NO_TRADE'}
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       <td
@@ -481,35 +522,37 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Top Controls & 3/3 vs 2/3 Tier Filter Bar */}
+      {/* Top Controls & Actionable / NO_TRADE / 3/3 / 2/3 Tier Filter Bar */}
       <section className="p-3.5 bg-white border border-slate-200 rounded-xl shadow-xs space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <div className="flex items-center gap-1.5 font-extrabold text-slate-900">
               <CalendarDays className={`h-4 w-4 ${isTricode ? 'text-indigo-700' : 'text-orange-600'}`} />
               <span>
-                کارنامه تاریخی مسابقات NBA به تفکیک توافق ۳/۳ ★ و ۲/۳ ({timeframe})
+                کارنامه تاریخی مسابقات NBA به تفکیک سیگنال خالص (Actionable)، گیت NO_TRADE، ۳/۳ ★ و ۲/۳ ({timeframe})
               </span>
             </div>
 
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-300 font-extrabold text-[11px]">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-              <span>Walk-Forward (Game_Date_ET &lt; Target) · پوشش ۱۰۰٪ بازی‌ها</span>
+              <span>Walk-Forward (Game_Date_ET &lt; Target)</span>
             </span>
 
-            {summary && (
-              <span className="px-2.5 py-0.5 rounded bg-slate-900 text-amber-300 font-mono font-extrabold">
-                {summary.settled_wins}/{summary.settled_days} WIN ({summary.overall_win_rate_pct}%)
+            {actSig && (
+              <span className="px-2.5 py-0.5 rounded bg-emerald-600 text-white font-mono font-extrabold">
+                ✅ Actionable: {actSig.wins}/{actSig.games} ({actSig.win_rate_pct}%)
               </span>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Tier Filter Pills: ALL vs 3/3 vs 2/3 */}
+            {/* Tier Filter Pills: ALL vs ACTIONABLE vs NO_TRADE vs 3/3 vs 2/3 */}
             <div className="inline-flex rounded-md border border-slate-300 overflow-hidden text-xs">
               {(
                 [
                   ['ALL', 'همه بازی‌ها'],
+                  ['ACTIONABLE', '✅ سیگنال خالص'],
+                  ['NO_TRADE', '⛔ NO_TRADE'],
                   ['3/3', 'فقط ۳/۳ ★'],
                   ['2/3', 'فقط ۲/۳'],
                 ] as const
@@ -562,29 +605,52 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Direct 3/3 vs 2/3 Scorecard Strip */}
+        {/* Direct Actionable vs NO_TRADE vs 3/3 vs 2/3 vs Raw Total Scorecard Strip */}
         {summary && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
-            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 flex items-center justify-between">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-1">
+            <div
+              data-testid="weekly-kpi-actionable"
+              className="rounded-lg border-2 border-emerald-400 bg-emerald-50/85 px-3 py-2 flex items-center justify-between"
+            >
               <div>
-                <div className="text-xs font-extrabold text-slate-900">کل بازی‌های تسویه‌شده</div>
-                <div className="text-[11px] font-mono text-slate-600" dir="ltr">
-                  {summary.settled_wins}W / {summary.settled_losses}L (N={summary.settled_days})
+                <div className="text-xs font-extrabold text-emerald-950">
+                  ✅ سیگنال خالص (Actionable)
+                </div>
+                <div className="text-[11px] font-mono text-emerald-900" dir="ltr">
+                  {actSig?.wins ?? 0}W / {actSig?.losses ?? 0}L (N={actSig?.games ?? 0} ·{' '}
+                  {actSig?.coverage_pct ?? 0}%)
                 </div>
               </div>
-              <div className="font-mono text-xl font-extrabold text-slate-900">
-                {summary.overall_win_rate_pct}%
+              <div className="font-mono text-xl font-extrabold text-emerald-900">
+                {actSig && actSig.games > 0 ? `${actSig.win_rate_pct}%` : '—'}
+              </div>
+            </div>
+
+            <div
+              data-testid="weekly-kpi-notrade"
+              className="rounded-lg border border-rose-300 bg-rose-50/75 px-3 py-2 flex items-center justify-between"
+            >
+              <div>
+                <div className="text-xs font-extrabold text-rose-950">
+                  ⛔ گیت NO_TRADE / وتو
+                </div>
+                <div className="text-[11px] text-rose-900">
+                  دفع <b className="font-mono">{ntSig?.avoided_losses ?? 0}</b> باخت | وتو:{' '}
+                  <b className="font-mono">{ntSig?.mismatch_veto_games ?? 0}</b>
+                </div>
+              </div>
+              <div className="font-mono text-xl font-extrabold text-rose-800">
+                {ntSig?.games ?? 0}
               </div>
             </div>
 
             <div className="rounded-lg border border-amber-300 bg-amber-50/80 px-3 py-2 flex items-center justify-between">
               <div>
                 <div className="text-xs font-extrabold text-amber-950">
-                  توافق کامل ۳/۳ ★ (کاندیداهای کمبو)
+                  توافق کامل ۳/۳ ★
                 </div>
                 <div className="text-[11px] font-mono text-amber-900" dir="ltr">
-                  {tier3?.wins ?? 0}W / {tier3?.losses ?? 0}L (N={tier3?.games ?? 0} ·{' '}
-                  {tier3?.share_pct ?? 0}%)
+                  {tier3?.wins ?? 0}W / {tier3?.losses ?? 0}L (N={tier3?.games ?? 0})
                 </div>
               </div>
               <div className="font-mono text-xl font-extrabold text-amber-950">
@@ -596,12 +662,23 @@ export const WeeklyScheduleTab: React.FC<Props> = ({
               <div>
                 <div className="text-xs font-extrabold text-sky-950">توافق اکثریت ۲/۳</div>
                 <div className="text-[11px] font-mono text-sky-900" dir="ltr">
-                  {tier2?.wins ?? 0}W / {tier2?.losses ?? 0}L (N={tier2?.games ?? 0} ·{' '}
-                  {tier2?.share_pct ?? 0}%)
+                  {tier2?.wins ?? 0}W / {tier2?.losses ?? 0}L (N={tier2?.games ?? 0})
                 </div>
               </div>
-              <div className="font-mono text-xl font-extrabold text-sky-950">
+              <div className="font-mono text-xl font-extrabold text-sky-900">
                 {tier2 && tier2.games > 0 ? `${tier2.win_rate_pct}%` : '—'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 flex items-center justify-between">
+              <div>
+                <div className="text-xs font-extrabold text-slate-900">کل خام تسویه‌شده</div>
+                <div className="text-[11px] font-mono text-slate-600" dir="ltr">
+                  {summary.settled_wins}W / {summary.settled_losses}L (N={summary.settled_days})
+                </div>
+              </div>
+              <div className="font-mono text-xl font-extrabold text-slate-900">
+                {summary.overall_win_rate_pct}%
               </div>
             </div>
           </div>

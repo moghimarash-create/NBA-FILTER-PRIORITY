@@ -43,6 +43,74 @@ export interface DateEntry {
   pending_count?: number;
 }
 
+export interface PregameTeamRecord {
+  season: string;
+  home_tricode: string;
+  away_tricode: string;
+  home_wins: number;
+  home_losses: number;
+  home_games: number;
+  home_record: string;
+  home_win_pct: number | null;
+  away_wins: number;
+  away_losses: number;
+  away_games: number;
+  away_record: string;
+  away_win_pct: number | null;
+  win_pct_diff: number | null;
+  both_min5_games: boolean;
+}
+
+export interface SignalGatesConfig {
+  quality_gate_enabled: boolean;
+  require_3of3: boolean;
+  min_purity_pct: number;
+  mismatch_veto_enabled: boolean;
+  mismatch_min_team_games: number;
+  mismatch_threshold_pct: number;
+}
+
+export interface SignalGateEvaluation {
+  signal_status: 'ACTIONABLE' | 'NO_TRADE';
+  is_actionable: boolean;
+  is_mismatch_veto: boolean;
+  is_weak_2of3: boolean;
+  is_low_purity: boolean;
+  primary_reason: 'MISMATCH_VETO' | 'WEAK_2OF3' | 'LOW_PURITY' | null;
+  reasons: string[];
+  badge_fa: string;
+  pregame_win_pct_diff: number | null;
+  home_pre_record: string;
+  away_pre_record: string;
+  home_pre_win_pct: number | null;
+  away_pre_win_pct: number | null;
+  home_pre_games: number;
+  away_pre_games: number;
+  mismatch_eligible: boolean;
+}
+
+export interface ActionableSignalsSummary {
+  games: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  coverage_pct: number;
+  pending_games?: number;
+}
+
+export interface NoTradeSignalsSummary {
+  games: number;
+  would_have_won: number;
+  avoided_losses: number;
+  counterfactual_win_rate_pct: number;
+  share_pct?: number;
+  mismatch_veto_games: number;
+  mismatch_avoided_losses: number;
+  weak_or_low_purity_games?: number;
+  pending_games?: number;
+  pending_mismatch_veto?: number;
+}
+
 export interface NBAGameSummary {
   row_order?: number;
   game_id: string;
@@ -70,6 +138,7 @@ export interface NBAGameSummary {
   total_points?: number | null;
   game_status?: number;
   game_status_text?: string;
+  pregame?: PregameTeamRecord;
 }
 
 export interface DatasetAudit {
@@ -300,6 +369,7 @@ export interface RowSummary {
   overlap_count?: number;
   total_member_overlap_count?: number;
   matched_members?: string[];
+  pregame?: PregameTeamRecord;
 }
 
 export interface ManualDayResponse {
@@ -318,6 +388,9 @@ export interface ManualDayResponse {
   include_today: boolean;
   base_pool_rows: number;
   target_row: RowSummary;
+  pregame_team_strength?: PregameTeamRecord;
+  signal_gate?: SignalGateEvaluation;
+  gates_config?: SignalGatesConfig;
   next_recommendation?: NextRecommendation | null;
   stats: {
     total_rows: number;
@@ -631,6 +704,9 @@ export interface AutoRunResponse {
   score_projections?: ScoreProjectionsPayload;
   formula_consensus?: FormulaConsensusPayload | null;
   consensus_sizing?: ConsensusSizingMeta;
+  pregame_team_strength?: PregameTeamRecord;
+  signal_gate?: SignalGateEvaluation;
+  gates_config?: SignalGatesConfig;
 }
 
 export interface WeeklyDayItem {
@@ -684,6 +760,8 @@ export interface WeeklyDayItem {
   applied_preview: string;
   geo_fig: string;
   bcd_phase: string;
+  pregame?: PregameTeamRecord;
+  signal_gate?: SignalGateEvaluation;
 }
 
 export interface WeekBlock {
@@ -696,6 +774,11 @@ export interface WeekBlock {
   dropped_days?: number;
   wins: number;
   losses: number;
+  actionable_games?: number;
+  actionable_wins?: number;
+  actionable_win_rate_pct?: number | null;
+  no_trade_games?: number;
+  mismatch_veto_games?: number;
   games_3of3?: number;
   wins_3of3?: number;
   games_2of3?: number;
@@ -715,6 +798,10 @@ export interface MonthlyBreakdownItem {
   net_wins: number;
   win_rate_pct: number;
   pnl_usd: number;
+  actionable_games?: number;
+  actionable_wins?: number;
+  actionable_win_rate_pct?: number;
+  no_trade_games?: number;
   games_3of3?: number;
   wins_3of3?: number;
   win_rate_3of3_pct?: number;
@@ -748,6 +835,7 @@ export interface WeeklyScheduleResponse {
   dropped_days?: number;
   start_date?: string;
   last_settled_date?: string;
+  gates_config?: SignalGatesConfig;
   summary: {
     settled_days: number;
     settled_games?: number;
@@ -757,6 +845,8 @@ export interface WeeklyScheduleResponse {
     dropped_days?: number;
     coverage_pct?: number;
     overall_win_rate_pct: number;
+    actionable_signals?: ActionableSignalsSummary;
+    no_trade_signals?: NoTradeSignalsSummary;
     tier_3of3?: ConsensusTierScorecard;
     tier_2of3?: ConsensusTierScorecard;
     up_signals?: {
@@ -794,6 +884,12 @@ export interface OptimizedChainCandidate {
   lead_excel_letter?: string;
   lead_family_key?: string;
   lead_family_label?: string;
+  has_early_matchup_and_arena?: boolean;
+  early_matchup_cols?: string[];
+  early_arena_cols?: string[];
+  train_objective_score?: number;
+  train_avg_confidence_pct?: number;
+  is_oos_discovery?: boolean;
   w1_key?: string;
   w2_key?: string;
   w3_key?: string;
@@ -844,7 +940,13 @@ export interface OptimizerResponse {
   timeframe?: GematriaMode;
   gematria_mode?: GematriaMode;
   query_ms: number;
+  cached?: boolean;
   target_window: string;
+  is_oos_discovery?: boolean;
+  enforce_matchup_early?: boolean;
+  train_games_count?: number;
+  oos_test_games_count?: number;
+  train_cutoff_date?: string | null;
   window_keys?: string[];
   window_labels?: string[];
   evaluated_candidates: number;
@@ -942,6 +1044,8 @@ export interface NightlyModeGameEval {
   consensus_tier: '3/3' | '2/3';
   is_3of3: boolean;
   outcome: 'WIN' | 'LOSS' | 'PENDING';
+  pregame?: PregameTeamRecord;
+  signal_gate?: SignalGateEvaluation;
   member_votes: Array<{
     short_label: string;
     predicted_dir: 'UP' | 'DOWN';
@@ -966,6 +1070,7 @@ export interface NightlyComboLegItem {
   away_score: number | null;
   home_score: number | null;
   dual_3of3_lock: boolean;
+  pregame_win_pct_diff?: number | null;
 }
 
 export interface NightlyComboTicket {
@@ -1001,10 +1106,12 @@ export interface NightlyBoardGameRow {
   total_points: number | null;
   game_status: number;
   game_status_text: string;
+  pregame?: PregameTeamRecord;
   full_name: NightlyModeGameEval | null;
   tricode: NightlyModeGameEval | null;
   modes_agree: boolean;
   dual_3of3_lock: boolean;
+  dual_actionable?: boolean;
 }
 
 export interface NightlySignalBoardResponse {
@@ -1012,20 +1119,30 @@ export interface NightlySignalBoardResponse {
   has_data: boolean;
   target_date: string;
   strict_walk_forward?: boolean;
+  gates_config?: SignalGatesConfig;
   fullname_chain?: { id: string; name: string };
   tricode_chain?: { id: string; name: string };
   summary: {
     total_games: number;
     fullname_3of3_count?: number;
     tricode_3of3_count?: number;
+    fullname_actionable_count?: number;
+    tricode_actionable_count?: number;
+    fullname_no_trade_count?: number;
+    tricode_no_trade_count?: number;
+    fullname_mismatch_veto_count?: number;
+    tricode_mismatch_veto_count?: number;
     dual_agree_count?: number;
     dual_3of3_lock_count?: number;
+    dual_actionable_count?: number;
     fullname_settled_games?: number;
     fullname_settled_wins?: number;
     fullname_win_rate_pct?: number | null;
+    fullname_actionable_win_rate_pct?: number | null;
     tricode_settled_games?: number;
     tricode_settled_wins?: number;
     tricode_win_rate_pct?: number | null;
+    tricode_actionable_win_rate_pct?: number | null;
   };
   combo_baskets: Record<
     'FULL_NAME' | 'TRICODE' | 'DUAL_3OF3',
@@ -1039,7 +1156,7 @@ export interface NightlySignalBoardResponse {
   query_ms: number;
 }
 
-// ---- Tab 5: Direct Statistical Comparison `FULL_NAME` vs `TRICODE`, Combo Simulator & 30-Team Audit ----
+// ---- Tab 5: Direct Statistical Comparison `FULL_NAME` vs `TRICODE`, Combo Simulator, 4-Pattern Loss Autopsy & 30-Team Audit ----
 export interface NBATeamAuditItem {
   tricode: string;
   full_name: string;
@@ -1072,6 +1189,8 @@ export interface AnalyticsModeSummary {
   wins: number;
   losses: number;
   win_rate_pct: number;
+  actionable?: ActionableSignalsSummary;
+  no_trade?: NoTradeSignalsSummary;
   tier_3of3: {
     games: number;
     wins: number;
@@ -1142,11 +1261,140 @@ export interface ComboSimulatorModeResult {
   }>;
 }
 
+export interface LossAutopsyPattern1Mode {
+  games: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  tier_3of3_win_rate_pct: number;
+  tier_2of3_win_rate_pct: number;
+  losses_2of3: number;
+  loss_share_2of3_pct: number;
+  losses_lt_60: number;
+  loss_share_lt_60_pct: number;
+  losses_lt_62: number;
+  loss_share_lt_62_pct: number;
+  losses_lt_65: number;
+  loss_share_lt_65_pct: number;
+  losses_2of3_or_lt_62: number;
+  loss_share_2of3_or_lt_62_pct: number;
+}
+
+export interface LossAutopsyCloneMetrics {
+  multi_game_nights: number;
+  mixed_actual_nights: number;
+  mixed_share_of_multi_nights_pct: number;
+  unidirectional_multi_nights: number;
+  unidirectional_multi_pct: number;
+  unidirectional_on_mixed_nights: number;
+  unidirectional_on_mixed_pct: number;
+  duplicate_pool_multi_nights: number;
+  duplicate_pool_multi_pct: number;
+  duplicate_pool_mixed_nights: number;
+  duplicate_pool_mixed_pct: number;
+  losses_in_unidirectional_mixed_nights: number;
+  share_of_total_losses_pct: number;
+}
+
+export interface LossAutopsySharedRegimeRow {
+  regime: string;
+  games: number;
+  actual_up_wins: number;
+  actual_up_pct: number;
+  actual_down_wins: number;
+  actual_down_pct: number;
+  tricode_win_rate_pct: number;
+  tricode_loss_rate_pct: number;
+  tricode_losses: number;
+  fullname_win_rate_pct: number;
+  fullname_loss_rate_pct: number;
+  fullname_losses: number;
+  dual_games: number;
+  dual_win_rate_pct: number;
+  dual_loss_rate_pct: number;
+}
+
+export interface LossAutopsyModeRegimeRow {
+  regime: string;
+  games: number;
+  actual_up_wins: number;
+  actual_up_pct: number;
+  actual_down_wins: number;
+  actual_down_pct: number;
+  model_win_rate_pct: number;
+  model_loss_rate_pct: number;
+  model_losses: number;
+  dual_games: number;
+  dual_win_rate_pct: number;
+  dual_loss_rate_pct: number;
+}
+
+export interface LossAutopsyPattern4Threshold {
+  contra_games: number;
+  contra_wins: number;
+  contra_losses: number;
+  contra_win_rate_pct: number;
+  contra_loss_rate_pct: number;
+  share_of_all_losses_pct: number;
+  share_of_min5_losses_pct: number;
+  pro_stronger_games: number;
+  pro_stronger_wins: number;
+  pro_stronger_win_rate_pct: number;
+}
+
+export interface LossAutopsyPattern4Mode {
+  total_games: number;
+  total_losses: number;
+  min5_eligible_games: number;
+  min5_eligible_losses: number;
+  diff_20: LossAutopsyPattern4Threshold;
+  diff_25: LossAutopsyPattern4Threshold;
+}
+
+export interface LossAutopsyPayload {
+  meta: {
+    total_settled_in_db: number;
+    opening_night_seed_games: number;
+    evaluated_5season_games: number;
+    evaluated_current_season_games: number;
+    evaluated_train_4season_games: number;
+    current_season_start: string;
+  };
+  pattern1_all_5seasons: Record<'TRICODE' | 'FULL_NAME' | 'DUAL', LossAutopsyPattern1Mode>;
+  pattern1_current_season: Record<'TRICODE' | 'FULL_NAME' | 'DUAL', LossAutopsyPattern1Mode>;
+  pattern2_same_night_clone_trap: {
+    multi_game_nights_total: number;
+    mixed_actual_nights_total: number;
+    mixed_actual_nights_pct: number;
+    tricode_all_members_have_ar_az: boolean;
+    fullname_all_members_have_ar_az: boolean;
+    pure_sky_no_ar_az_benchmark: LossAutopsyCloneMetrics;
+    tricode_active: LossAutopsyCloneMetrics;
+    fullname_active: LossAutopsyCloneMetrics;
+    dual_agree: LossAutopsyCloneMetrics;
+    members_ar_az_audit: Array<{
+      mode: string;
+      chain_id: string;
+      has_ar_az: boolean;
+      columns: string[];
+    }>;
+  };
+  pattern3_regimes_5seasons: {
+    ruler_sync: LossAutopsySharedRegimeRow[];
+    spread_regime: Record<'TRICODE' | 'FULL_NAME', LossAutopsyModeRegimeRow[]>;
+    bcd_phase: Record<'TRICODE' | 'FULL_NAME', LossAutopsyModeRegimeRow[]>;
+    weekday: LossAutopsySharedRegimeRow[];
+  };
+  pattern4_all_5seasons: Record<'TRICODE' | 'FULL_NAME' | 'DUAL', LossAutopsyPattern4Mode>;
+  pattern4_current_season: Record<'TRICODE' | 'FULL_NAME' | 'DUAL', LossAutopsyPattern4Mode>;
+}
+
 export interface AnalyticsReportResponse {
   ok: boolean;
   has_both_modes: boolean;
   strict_walk_forward?: boolean;
   window: string;
+  gates_config?: SignalGatesConfig;
   head_to_head: {
     evaluated_settled_games: number;
     date_from: string;
@@ -1157,7 +1405,17 @@ export interface AnalyticsReportResponse {
     delta_overall_pct: number;
     leader_3of3: 'FULL_NAME' | 'TRICODE' | 'TIE';
     delta_3of3_pct: number;
-    dual_agree: { games: number; wins: number; losses: number; win_rate_pct: number; share_pct: number };
+    leader_actionable?: 'FULL_NAME' | 'TRICODE' | 'TIE';
+    delta_actionable_pct?: number;
+    dual_agree: {
+      games: number;
+      wins: number;
+      losses: number;
+      win_rate_pct: number;
+      share_pct: number;
+      actionable?: ActionableSignalsSummary;
+      no_trade?: NoTradeSignalsSummary;
+    };
     dual_3of3: { games: number; wins: number; losses: number; win_rate_pct: number; share_pct: number };
     disagree: {
       games: number;
@@ -1167,6 +1425,7 @@ export interface AnalyticsReportResponse {
       tricode_win_rate_pct: number;
     };
   } | null;
+  loss_autopsy?: LossAutopsyPayload | null;
   combo_simulator: Record<'FULL_NAME' | 'TRICODE' | 'DUAL_3OF3', ComboSimulatorModeResult> | null;
   monthly_comparison: Array<{
     month: string;
@@ -1191,11 +1450,13 @@ export interface AnalyticsReportResponse {
     away_score: number | null;
     home_score: number | null;
     actual_dir: string;
+    pregame?: PregameTeamRecord;
     fn_dir: 'UP' | 'DOWN';
     fn_vote: string;
     fn_is_3of3: boolean;
     fn_conf: number;
     fn_outcome: string;
+    fn_gate?: SignalGateEvaluation;
     fn_deg1: number;
     fn_deg2: number;
     fn_deg3: number;
@@ -1204,11 +1465,13 @@ export interface AnalyticsReportResponse {
     tr_is_3of3: boolean;
     tr_conf: number;
     tr_outcome: string;
+    tr_gate?: SignalGateEvaluation;
     tr_deg1: number;
     tr_deg2: number;
     tr_deg3: number;
     modes_agree: boolean;
     dual_3of3: boolean;
+    dual_actionable?: boolean;
   }>;
   query_ms: number;
 }

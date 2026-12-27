@@ -304,6 +304,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
     ['14d', '۱۴ روز اخیر'],
     ['30d', '۳۰ روز اخیر'],
     ['90d', '۹۰ روز اخیر'],
+    ['train_2022_26', '۴ فصل Train ۲۲-۲۶'],
     ['season_2026_27', 'فصل جاری ۲۰۲۶-۲۷'],
     ['all', 'کل ۵ فصل'],
   ];
@@ -311,23 +312,27 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   const pendingGamesCount = summary?.pending_games ?? summary?.pending_days ?? 0;
   const tier3 = summary?.tier_3of3;
   const tier2 = summary?.tier_2of3;
+  const actSig = summary?.actionable_signals;
+  const ntSig = summary?.no_trade_signals;
 
   const kpiCollapsedPills = summary ? (
     <>
+      {actSig && (
+        <span className="rounded bg-emerald-600 text-white px-2 py-0.5 font-mono font-extrabold ltr-num">
+          ✅ Actionable: {actSig.win_rate_pct.toFixed(1)}% ({actSig.wins}/{actSig.games})
+        </span>
+      )}
       <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-2 py-0.5 font-mono font-extrabold ltr-num">
-        Win: {summary.overall_win_rate_pct.toFixed(1)}%
-      </span>
-      <span className="rounded bg-emerald-50 border border-emerald-300 text-emerald-900 px-2 py-0.5 font-mono font-bold ltr-num">
-        {summary.settled_wins}W / {summary.settled_losses}L
+        کل: {summary.overall_win_rate_pct.toFixed(1)}% ({summary.settled_wins}W/{summary.settled_losses}L)
       </span>
       {tier3 && (
         <span className="rounded bg-orange-100 border border-orange-300 text-orange-950 px-2 py-0.5 font-mono font-extrabold ltr-num">
           3/3 ★: {tier3.win_rate_pct.toFixed(1)}% ({tier3.wins}/{tier3.games})
         </span>
       )}
-      {tier2 && (
-        <span className="rounded bg-sky-50 border border-sky-200 text-sky-900 px-2 py-0.5 font-mono font-bold ltr-num">
-          2/3: {tier2.win_rate_pct.toFixed(1)}% ({tier2.wins}/{tier2.games})
+      {ntSig && (
+        <span className="rounded bg-rose-50 border border-rose-300 text-rose-900 px-2 py-0.5 font-mono font-bold ltr-num">
+          ⛔ NO_TRADE: {ntSig.games} (دفع {ntSig.avoided_losses} باخت)
         </span>
       )}
     </>
@@ -414,6 +419,21 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {liveAuto?.signal_gate && (
+            <span
+              data-testid="scorecard-target-gate-badge"
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-extrabold ${
+                liveAuto.signal_gate.is_actionable
+                  ? 'bg-emerald-100 border-emerald-400 text-emerald-950'
+                  : liveAuto.signal_gate.is_mismatch_veto
+                  ? 'bg-rose-100 border-rose-400 text-rose-950'
+                  : 'bg-amber-100 border-amber-300 text-amber-950'
+              }`}
+            >
+              {liveAuto.signal_gate.badge_fa}
+            </span>
+          )}
+
           {formulaConsensus && (
             <FormulaConsensusBadge
               consensus={formulaConsensus}
@@ -441,49 +461,79 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Box 1: Collapsible 4 KPI Scorecard Cards (Total Win Rate, 3/3 ★ Consensus, 2/3 Consensus, Upcoming PENDING) */}
+      {/* Box 1: Collapsible 5 KPI Scorecard Cards (Actionable Pure Signals, NO_TRADE Gate, 3/3 ★, Raw All Games, Upcoming PENDING) */}
       <CollapsibleBox
         storageKey="top_kpi_cards"
-        title={`۴ کارت کارنامه بدون نشت داده (${timeframe}) به تفکیک توافق ۳/۳ ★ و ۲/۳`}
+        title={`۵ کارت کارنامه بدون نشت داده (${timeframe}): سیگنال خالص قابل معامله (Actionable)، گیت NO_TRADE، توافق ۳/۳ ★ و کل بازی‌ها`}
         icon={<BarChart3 className="h-3.5 w-3.5 text-emerald-700" />}
         summaryPills={kpiCollapsedPills}
         className="rounded-lg border border-slate-200 bg-white overflow-hidden"
         headerClassName="px-3 py-1.5 bg-slate-50/80 hover:bg-slate-100/70 transition-colors"
         bodyClassName="p-2.5 border-t border-slate-200/70"
       >
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-          {/* Card 1: Overall Win / Loss */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          {/* Card 1: Actionable Pure Signals (Passes 3/3 + Purity + Mismatch Veto) */}
           <div
             onClick={onOpenWeeklyTab}
-            className="rounded-lg border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/60 px-3.5 py-2 flex items-center justify-between cursor-pointer transition-colors"
-            title="کلیک برای مشاهده جدول کامل کارنامه تاریخی در تب ۳"
+            data-testid="scorecard-kpi-actionable-card"
+            className="rounded-lg border-2 border-emerald-400 bg-gradient-to-br from-emerald-50 via-white to-teal-50/70 hover:bg-emerald-100/60 px-3 py-2 flex items-center justify-between cursor-pointer transition-colors"
+            title="سیگنال‌های خالص قابل معامله پس از عبور از گیت NO_TRADE و وتوی MISMATCH_VETO"
           >
             <div>
-              <div className="text-[11px] font-bold text-emerald-950">
-                نرخ برد کل تک‌بازی ({summary?.settled_wins ?? 0}W / {summary?.settled_losses ?? 0}L)
+              <div className="text-[11px] font-extrabold text-emerald-950">
+                ✅ سیگنال‌های خالص قابل معامله
               </div>
-              <div className="text-[10px] text-emerald-800 font-mono mt-0.5" dir="ltr">
-                Home(UP): {summary?.up_signals?.wins ?? 0}/{summary?.up_signals?.total ?? 0} (
-                {(summary?.up_signals?.win_rate_pct ?? 0).toFixed(1)}%)
+              <div className="text-[10px] text-emerald-900 font-mono mt-0.5" dir="ltr">
+                {actSig ? `${actSig.wins}W / ${actSig.losses}L (N=${actSig.games})` : '0W / 0L'}
               </div>
-              <div className="text-[10px] text-rose-800 font-mono mt-0.5" dir="ltr">
-                Away(DN): {summary?.down_signals?.wins ?? 0}/{summary?.down_signals?.total ?? 0} (
-                {(summary?.down_signals?.win_rate_pct ?? 0).toFixed(1)}%)
+              <div className="text-[10px] text-emerald-800 font-semibold mt-0.5">
+                پوشش خالص:{' '}
+                <b className="font-mono ltr-num">{actSig ? `${actSig.coverage_pct}%` : '0%'}</b>
               </div>
             </div>
             <div
-              data-testid="scorecard-kpi-winrate"
+              data-testid="scorecard-kpi-actionable"
               dir="ltr"
               className="font-mono text-xl sm:text-2xl font-extrabold text-emerald-900 tabular-nums"
             >
-              {summary ? `${summary.overall_win_rate_pct.toFixed(1)}%` : '—'}
+              {actSig && actSig.games > 0 ? `${actSig.win_rate_pct.toFixed(1)}%` : '—'}
             </div>
           </div>
 
-          {/* Card 2: Unanimous 3/3 ★ Consensus Scorecard */}
+          {/* Card 2: Filtered NO_TRADE / MISMATCH_VETO Games */}
           <div
             onClick={onOpenWeeklyTab}
-            className="rounded-lg border border-amber-300 bg-amber-50/80 hover:bg-amber-100/70 px-3.5 py-2 flex items-center justify-between cursor-pointer transition-colors"
+            data-testid="scorecard-kpi-notrade-card"
+            className="rounded-lg border border-rose-300 bg-rose-50/70 hover:bg-rose-100/60 px-3 py-2 flex items-center justify-between cursor-pointer transition-colors"
+            title="بازی‌های فیلترشده توسط گیت NO_TRADE (۲/۳ یا خلوص پایین) و وتوی اختلاف قدرت فصل (MISMATCH_VETO)"
+          >
+            <div>
+              <div className="text-[11px] font-extrabold text-rose-950">
+                ⛔ گیت NO_TRADE و وتوی قدرت
+              </div>
+              <div className="text-[10px] text-rose-900 font-semibold mt-0.5">
+                دفع باخت: <b className="font-mono ltr-num">{ntSig?.avoided_losses ?? 0}</b> از{' '}
+                <b className="font-mono ltr-num">{ntSig?.games ?? 0}</b> بازی
+              </div>
+              <div className="text-[10px] text-rose-800 font-semibold mt-0.5">
+                وتوی MISMATCH:{' '}
+                <b className="font-mono ltr-num">{ntSig?.mismatch_veto_games ?? 0}</b> (دفع{' '}
+                <b className="font-mono ltr-num">{ntSig?.mismatch_avoided_losses ?? 0}</b> باخت)
+              </div>
+            </div>
+            <div
+              data-testid="scorecard-kpi-notrade"
+              dir="ltr"
+              className="font-mono text-lg sm:text-xl font-extrabold text-rose-800 tabular-nums"
+            >
+              {ntSig ? `${ntSig.games}` : '0'}
+            </div>
+          </div>
+
+          {/* Card 3: Unanimous 3/3 ★ Consensus Scorecard */}
+          <div
+            onClick={onOpenWeeklyTab}
+            className="rounded-lg border border-amber-300 bg-amber-50/80 hover:bg-amber-100/70 px-3 py-2 flex items-center justify-between cursor-pointer transition-colors"
           >
             <div>
               <div className="text-[11px] font-extrabold text-amber-950">
@@ -493,8 +543,10 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
                 {tier3 ? `${tier3.wins}W / ${tier3.losses}L (N=${tier3.games})` : '0W / 0L'}
               </div>
               <div className="text-[10px] text-amber-800 font-semibold mt-0.5">
-                سهم از کل بازی‌ها:{' '}
-                <b className="font-mono ltr-num">{tier3 ? `${tier3.share_pct}%` : '0%'}</b>
+                ۲/۳ اکثریت:{' '}
+                <b className="font-mono ltr-num">
+                  {tier2 && tier2.games > 0 ? `${tier2.win_rate_pct.toFixed(1)}%` : '0%'}
+                </b>
               </div>
             </div>
             <div
@@ -506,45 +558,47 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Card 3: Majority 2/3 Consensus Scorecard */}
+          {/* Card 4: Overall Raw Win / Loss */}
           <div
             onClick={onOpenWeeklyTab}
-            className="rounded-lg border border-sky-200 bg-sky-50/75 hover:bg-sky-100/60 px-3.5 py-2 flex items-center justify-between cursor-pointer transition-colors"
+            className="rounded-lg border border-slate-200 bg-slate-50/85 hover:bg-slate-100/80 px-3 py-2 flex items-center justify-between cursor-pointer transition-colors"
+            title="نرخ برد خام تمام بازی‌های تسویه‌شده (قبل از فیلتر گیت NO_TRADE)"
           >
             <div>
-              <div className="text-[11px] font-bold text-sky-950">توافق اکثریت ۲/۳ (تک‌بازی)</div>
-              <div className="text-[10px] text-sky-900 font-mono mt-0.5" dir="ltr">
-                {tier2 ? `${tier2.wins}W / ${tier2.losses}L (N=${tier2.games})` : '0W / 0L'}
+              <div className="text-[11px] font-bold text-slate-900">
+                کل خام ({summary?.settled_wins ?? 0}W / {summary?.settled_losses ?? 0}L)
               </div>
-              <div className="text-[10px] text-sky-800 font-semibold mt-0.5">
-                سهم از کل بازی‌ها:{' '}
-                <b className="font-mono ltr-num">{tier2 ? `${tier2.share_pct}%` : '0%'}</b>
+              <div className="text-[10px] text-emerald-800 font-mono mt-0.5" dir="ltr">
+                Home(UP): {(summary?.up_signals?.win_rate_pct ?? 0).toFixed(1)}%
+              </div>
+              <div className="text-[10px] text-rose-800 font-mono mt-0.5" dir="ltr">
+                Away(DN): {(summary?.down_signals?.win_rate_pct ?? 0).toFixed(1)}%
               </div>
             </div>
             <div
-              data-testid="scorecard-kpi-2of3"
+              data-testid="scorecard-kpi-winrate"
               dir="ltr"
-              className="font-mono text-xl sm:text-2xl font-extrabold text-sky-900 tabular-nums"
+              className="font-mono text-xl sm:text-2xl font-extrabold text-slate-900 tabular-nums"
             >
-              {tier2 && tier2.games > 0 ? `${tier2.win_rate_pct.toFixed(1)}%` : '—'}
+              {summary ? `${summary.overall_win_rate_pct.toFixed(1)}%` : '—'}
             </div>
           </div>
 
-          {/* Card 4: Upcoming PENDING NBA Games */}
+          {/* Card 5: Upcoming PENDING NBA Games */}
           <div
             onClick={onOpenWeeklyTab}
-            className="rounded-lg border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100/60 px-3.5 py-2 flex items-center justify-between cursor-pointer transition-colors"
+            className="rounded-lg border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100/60 px-3 py-2 flex items-center justify-between cursor-pointer transition-colors"
           >
             <div>
               <div className="text-[11px] font-bold text-indigo-950">
-                بازی‌های آینده PENDING در برنامه
+                بازی‌های آینده PENDING
               </div>
               <div className="text-[10px] text-indigo-900 font-mono mt-0.5" dir="ltr">
-                Home(UP): {summary?.pending_up ?? 0} · Away(DN): {summary?.pending_down ?? 0}
+                UP: {summary?.pending_up ?? 0} · DN: {summary?.pending_down ?? 0}
               </div>
               <div className="text-[10px] text-indigo-800 font-semibold mt-0.5">
-                ۳/۳ آینده: <b className="font-mono">{tier3?.pending_games ?? 0}</b> | ۲/۳ آینده:{' '}
-                <b className="font-mono">{tier2?.pending_games ?? 0}</b>
+                خالص آینده: <b className="font-mono">{actSig?.pending_games ?? 0}</b> | ۳/۳:{' '}
+                <b className="font-mono">{tier3?.pending_games ?? 0}</b>
               </div>
             </div>
             <div
