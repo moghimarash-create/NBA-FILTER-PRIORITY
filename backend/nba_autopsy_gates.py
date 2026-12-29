@@ -14,6 +14,8 @@ import datetime
 from collections import defaultdict
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .schema import DIFFERENTIAL_SIGNED_COL_KEYS
+
 TEAM_MATCHUP_AR_AZ_ALL_COLS: frozenset[str] = frozenset(
     {
         "Channel_B_Score",
@@ -23,6 +25,7 @@ TEAM_MATCHUP_AR_AZ_ALL_COLS: frozenset[str] = frozenset(
         "Channel_D_Score",
         "Channel_D_Sign",
         "BCD_Phase",
+        "Net_BCD_Total",
         "Spread_C_vs_B",
         "Spread_Regime",
     }
@@ -34,8 +37,32 @@ TEAM_MATCHUP_REQUIRED_COLS: frozenset[str] = frozenset(
         "Channel_C_Score",
         "Channel_D_Score",
         "BCD_Phase",
+        "Net_BCD_Total",
         "Spread_C_vs_B",
         "Spread_Regime",
+    }
+)
+
+# Team/Player differential columns eligible for the mandatory >= 2 early-step rule in differential modes
+# (strictly excluding Spread_C_vs_B and Spread_Regime).
+DIFFERENTIAL_TEAM_PLAYER_COLS: frozenset[str] = frozenset(
+    set(DIFFERENTIAL_SIGNED_COL_KEYS)
+    | {
+        "Net_BCD_Total",
+        "BCD_Phase",
+        "Channel_B_Sign",
+        "Channel_C_Sign",
+        "Channel_D_Sign",
+        "Polarity_Lock",
+        "Dom_Elem_1",
+        "Dom_Elem_2",
+        "Elem_Pair",
+        "Interaction_Regime",
+        "Hard_Soft_Regime",
+        "Fast5_Polarity",
+        "Outer5_Polarity",
+        "Fast_Outer_Sync",
+        "Astro_Power_Tier",
     }
 )
 
@@ -47,31 +74,34 @@ ARENA_POLARITY_REQUIRED_COLS: frozenset[str] = frozenset(
 )
 
 DEFAULT_SIGNAL_GATES_CONFIG: Dict[str, Any] = {
-    "quality_gate_enabled": True,
-    "require_3of3": True,
+    "no_trade_enabled": False,
+    "quality_gate_enabled": False,
+    "require_3of3": False,
     "min_purity_pct": 62.0,
-    "mismatch_veto_enabled": True,
+    "mismatch_veto_enabled": False,
     "mismatch_min_team_games": 5,
     "mismatch_threshold_pct": 20.0,
 }
 
 
 def normalize_signal_gates_config(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """
+    Normalize signal gates config while strictly enforcing the global mandatory rule:
+    `NO_TRADE = 0` (`100.0%` game coverage across all settled and PENDING games).
+    """
     cfg = copy.deepcopy(DEFAULT_SIGNAL_GATES_CONFIG)
-    if not raw:
-        return cfg
-    if "quality_gate_enabled" in raw and raw["quality_gate_enabled"] is not None:
-        cfg["quality_gate_enabled"] = bool(raw["quality_gate_enabled"])
-    if "require_3of3" in raw and raw["require_3of3"] is not None:
-        cfg["require_3of3"] = bool(raw["require_3of3"])
-    if "min_purity_pct" in raw and raw["min_purity_pct"] is not None:
-        cfg["min_purity_pct"] = round(max(50.0, min(95.0, float(raw["min_purity_pct"]))), 2)
-    if "mismatch_veto_enabled" in raw and raw["mismatch_veto_enabled"] is not None:
-        cfg["mismatch_veto_enabled"] = bool(raw["mismatch_veto_enabled"])
-    if "mismatch_min_team_games" in raw and raw["mismatch_min_team_games"] is not None:
-        cfg["mismatch_min_team_games"] = max(1, min(30, int(raw["mismatch_min_team_games"])))
-    if "mismatch_threshold_pct" in raw and raw["mismatch_threshold_pct"] is not None:
-        cfg["mismatch_threshold_pct"] = round(max(5.0, min(60.0, float(raw["mismatch_threshold_pct"]))), 2)
+    if raw:
+        if "min_purity_pct" in raw and raw["min_purity_pct"] is not None:
+            cfg["min_purity_pct"] = round(max(50.0, min(95.0, float(raw["min_purity_pct"]))), 2)
+        if "mismatch_min_team_games" in raw and raw["mismatch_min_team_games"] is not None:
+            cfg["mismatch_min_team_games"] = max(1, min(30, int(raw["mismatch_min_team_games"])))
+        if "mismatch_threshold_pct" in raw and raw["mismatch_threshold_pct"] is not None:
+            cfg["mismatch_threshold_pct"] = round(max(5.0, min(60.0, float(raw["mismatch_threshold_pct"]))), 2)
+    # Lock NO_TRADE = 0 (100% coverage mandatory)
+    cfg["no_trade_enabled"] = False
+    cfg["quality_gate_enabled"] = False
+    cfg["require_3of3"] = False
+    cfg["mismatch_veto_enabled"] = False
     return cfg
 
 
@@ -155,14 +185,15 @@ def evaluate_signal_gates(
     gates_cfg: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Evaluate Smart `NO_TRADE` Quality Gate (Fix #2) and Leak-Free `MISMATCH_VETO` Gate (Fix #3)
-    without mutating the underlying astrological `predicted_dir` (`UP`/`DOWN`).
+    100.0% Coverage Signal Evaluator (`NO_TRADE = 0`):
+    Every settled and PENDING game is strictly `ACTIONABLE` (`is_actionable = True`, `signal_status = "ACTIONABLE"`).
+    Retains `3/3 vs 2/3` and pre-game intra-season mismatch purely as non-blocking analytical metadata.
     """
     cfg = normalize_signal_gates_config(gates_cfg)
-    reasons: List[str] = []
-    is_mismatch_veto = False
-    is_weak_2of3 = False
-    is_low_purity = False
+    analytical_notes: List[str] = []
+    is_mismatch_note = False
+    is_weak_2of3 = not bool(is_3of3)
+    is_low_purity = float(confidence_pct) < float(cfg["min_purity_pct"])
 
     pg = dict(pregame_info or {})
     diff = pg.get("win_pct_diff")
@@ -171,50 +202,31 @@ def evaluate_signal_gates(
     min_g = int(cfg["mismatch_min_team_games"])
     m_th = float(cfg["mismatch_threshold_pct"])
 
-    if cfg["mismatch_veto_enabled"] and diff is not None and hg >= min_g and ag >= min_g:
+    if diff is not None and hg >= min_g and ag >= min_g:
         d_val = float(diff)
         if (d_val >= m_th and predicted_dir == "DOWN") or (d_val <= -m_th and predicted_dir == "UP"):
-            is_mismatch_veto = True
-            reasons.append("MISMATCH_VETO")
+            is_mismatch_note = True
+            analytical_notes.append("CONTRA_SEASON_RECORD_NOTE")
+    if is_weak_2of3:
+        analytical_notes.append("VOTE_2OF3_METADATA")
 
-    if cfg["quality_gate_enabled"]:
-        if cfg["require_3of3"] and not is_3of3:
-            is_weak_2of3 = True
-            reasons.append("WEAK_2OF3")
-        if float(confidence_pct) < float(cfg["min_purity_pct"]):
-            is_low_purity = True
-            reasons.append("LOW_PURITY")
-
-    is_actionable = len(reasons) == 0
-    signal_status = "ACTIONABLE" if is_actionable else "NO_TRADE"
-    primary_reason: Optional[str] = None
-    if not is_actionable:
-        if is_mismatch_veto:
-            primary_reason = "MISMATCH_VETO"
-        elif is_weak_2of3:
-            primary_reason = "WEAK_2OF3"
-        else:
-            primary_reason = "LOW_PURITY"
-
-    if is_actionable:
-        badge_fa = "✅ سیگنال خالص قابل معامله (ACTIONABLE)"
-    elif primary_reason == "MISMATCH_VETO":
-        badge_fa = f"⛔ NO_TRADE · MISMATCH_VETO (اختلاف برد فصل ≥ {m_th:g}٪)"
-    elif is_weak_2of3 and is_low_purity:
-        badge_fa = f"⏸️ NO_TRADE · توافق ۲/۳ + خلوص < {cfg['min_purity_pct']:g}٪"
-    elif is_weak_2of3:
-        badge_fa = "⏸️ NO_TRADE · توافق ضعیف ۲/۳"
-    else:
-        badge_fa = f"⏸️ NO_TRADE · خلوص همزاد < {cfg['min_purity_pct']:g}٪"
+    badge_fa = (
+        "✅ پوشش ۱۰۰٪ (NO_TRADE = 0) · توافق کامل ۳/۳ ★"
+        if is_3of3
+        else "✅ پوشش ۱۰۰٪ (NO_TRADE = 0) · توافق اکثریت ۲/۳"
+    )
 
     return {
-        "signal_status": signal_status,
-        "is_actionable": is_actionable,
-        "is_mismatch_veto": is_mismatch_veto,
+        "signal_status": "ACTIONABLE",
+        "is_actionable": True,
+        "no_trade": False,
+        "is_mismatch_veto": False,
+        "is_mismatch_note": is_mismatch_note,
         "is_weak_2of3": is_weak_2of3,
         "is_low_purity": is_low_purity,
-        "primary_reason": primary_reason,
-        "reasons": reasons,
+        "primary_reason": None,
+        "reasons": [],
+        "analytical_notes": analytical_notes,
         "badge_fa": badge_fa,
         "pregame_win_pct_diff": diff,
         "home_pre_record": pg.get("home_record", "0-0"),

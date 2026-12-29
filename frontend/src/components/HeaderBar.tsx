@@ -4,22 +4,28 @@ import {
   CalendarDays,
   ChevronDown,
   ChevronUp,
-  Database,
+  Cpu,
   ExternalLink,
   FileSpreadsheet,
   Filter,
   FolderUp,
   Hash,
+  Layers,
   RefreshCw,
   Settings,
   Sparkles,
   Trophy,
+  Users,
   Zap,
 } from 'lucide-react';
 import {
   ActiveTab,
+  DATASET_MODE_META,
+  DATASET_MODES_ORDER,
   DatasetAudit,
+  DatasetMode,
   DatasetProfile,
+  DecisionEngineMode,
   GematriaMode,
   PriceSyncStatus,
   PriorityChain,
@@ -30,6 +36,8 @@ import { useCollapsibleGlobal } from './CollapsibleBox';
 interface Props {
   timeframe: GematriaMode;
   onChangeTimeframe: (next: GematriaMode) => void;
+  decisionEngineMode: DecisionEngineMode;
+  onChangeDecisionEngineMode: (next: DecisionEngineMode) => void;
   activeTab: ActiveTab;
   onChangeTab: (tab: ActiveTab) => void;
   includeToday: boolean;
@@ -45,8 +53,7 @@ interface Props {
   onOpenSettings: () => void;
   activeProfile: DatasetProfile | null;
   audit: DatasetAudit | null;
-  fullnameAudit?: DatasetAudit | null;
-  tricodeAudit?: DatasetAudit | null;
+  auditsByMode?: Partial<Record<DatasetMode, DatasetAudit | null>>;
   activeChain: PriorityChain | null;
   authEnabled?: boolean;
   onLogout?: () => void;
@@ -74,9 +81,19 @@ const NBAPriorityFunnelLogo: React.FC = () => (
   </svg>
 );
 
+function renderModeIcon(mode: DatasetMode) {
+  if (mode === 'PLAYER_J1') return <Users className="h-3.5 w-3.5 shrink-0" />;
+  if (mode === 'SCENARIO_C' || mode === 'SCENARIO_B')
+    return <Layers className="h-3.5 w-3.5 shrink-0" />;
+  if (mode === 'TRICODE') return <Hash className="h-3.5 w-3.5 shrink-0" />;
+  return <Trophy className="h-3.5 w-3.5 shrink-0" />;
+}
+
 export const HeaderBar: React.FC<Props> = ({
   timeframe,
   onChangeTimeframe,
+  decisionEngineMode,
+  onChangeDecisionEngineMode,
   activeTab,
   onChangeTab,
   includeToday,
@@ -92,8 +109,7 @@ export const HeaderBar: React.FC<Props> = ({
   onOpenSettings,
   activeProfile,
   audit,
-  fullnameAudit = null,
-  tricodeAudit = null,
+  auditsByMode = {},
   activeChain,
   authEnabled = false,
   onLogout,
@@ -101,37 +117,27 @@ export const HeaderBar: React.FC<Props> = ({
 }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const { allExpanded, toggleAllBoxes } = useCollapsibleGlobal();
-  const isTricode = timeframe === 'TRICODE';
+  const modeMeta = DATASET_MODE_META[timeframe];
 
   const tabClass = (tab: ActiveTab) =>
     `h-8 px-3 rounded-md text-xs font-bold transition-colors border flex items-center gap-1.5 whitespace-nowrap ${
       activeTab === tab
-        ? isTricode
+        ? modeMeta.is_differential
+          ? 'bg-emerald-700 text-white border-emerald-700 shadow-2xs'
+          : timeframe === 'TRICODE'
           ? 'bg-indigo-700 text-white border-indigo-700 shadow-2xs'
           : 'bg-orange-600 text-white border-orange-600 shadow-2xs'
         : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
     }`;
 
   const chainSteps = activeChain?.steps?.filter((s) => s.enabled) || [];
-  const fnAudit = fullnameAudit || (!isTricode ? audit : null);
-  const trAudit = tricodeAudit || (isTricode ? audit : null);
-  const fnSettled = fnAudit?.settled_rows ?? audit?.settled_rows ?? 0;
-  const fnPending = fnAudit?.pending_rows ?? audit?.pending_rows ?? 0;
-  const trSettled = trAudit?.settled_rows ?? audit?.settled_rows ?? 0;
-  const trPending = trAudit?.pending_rows ?? audit?.pending_rows ?? 0;
-
   const latestSettledLabel =
     priceSyncStatus?.last_settled_date || audit?.last_settled_date || '—';
   const priceSyncHasError = priceSyncStatus?.last_status === 'ERROR';
   const priceSyncTooltip = [
     'موتور رسمی دریافت برنامه و نتایج بسکتبال NBA از فید cdn.nba.com',
     'تسویه انحصاری بازی‌های دارای gameStatus == 3 (Final با احتساب وقت اضافه OT)',
-    `آخرین شب تسویه‌شده: ${latestSettledLabel}${
-      priceSyncStatus?.last_settled_matchup ? ` (${priceSyncStatus.last_settled_matchup})` : ''
-    }`,
-    priceSyncStatus?.last_sync_et
-      ? `آخرین بررسی خودکار/دستی: ${priceSyncStatus.last_sync_et}`
-      : 'آماده سینک جراحی‌شده ۷ ستون نتیجه بدون دست‌زدن به ۸۷ ستون نجومی، رمل و جمتریا',
+    `آخرین شب تسویه‌شده: ${latestSettledLabel}`,
     priceSyncStatus?.last_message || '',
   ]
     .filter(Boolean)
@@ -139,61 +145,76 @@ export const HeaderBar: React.FC<Props> = ({
 
   return (
     <header className="border-b border-orange-200/80 bg-gradient-to-b from-slate-50 to-white shadow-2xs">
-      {/* Top Dual Gematria Mode Switcher Bar: FULL_NAME vs TRICODE */}
+      {/* Top 5-Mode Dataset Switcher + 3-Engine Quick Switch + Live NBA CDN Status */}
       <div className="bg-gradient-to-l from-slate-950 via-slate-900 to-indigo-950 text-slate-100 border-b border-slate-800">
         <div className="max-w-[1640px] mx-auto px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
           <div
-            data-testid="header-gematria-mode-toggle"
-            className="inline-flex flex-wrap items-center gap-1.5 rounded-xl bg-slate-950/90 border border-slate-700/80 p-1"
+            data-testid="header-dataset-mode-toggle"
+            className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-slate-950/90 border border-slate-700/80 p-1"
           >
-            <button
-              id="btn-mode-fullname"
-              data-testid="btn-mode-fullname"
-              type="button"
-              onClick={() => onChangeTimeframe('FULL_NAME')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-all ${
-                !isTricode
-                  ? 'bg-gradient-to-r from-orange-400 via-amber-300 to-yellow-200 text-slate-950 shadow-sm'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
-              }`}
-            >
-              <Trophy className="h-3.5 w-3.5 shrink-0" />
-              <span>
-                🏀 نام کامل تیم · <span className="font-mono">FULL_NAME</span> (
-                <span dir="ltr" className="font-mono ltr-num">
-                  {audit || fnAudit
-                    ? `${fnSettled.toLocaleString()} + ${fnPending} PENDING`
-                    : 'Los Angeles Lakers'}
-                </span>
-                )
-              </span>
-            </button>
-
-            <button
-              id="btn-mode-tricode"
-              data-testid="btn-mode-tricode"
-              type="button"
-              onClick={() => onChangeTimeframe('TRICODE')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-all ${
-                isTricode
-                  ? 'bg-indigo-600 text-white shadow-sm ring-1 ring-indigo-300/70'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
-              }`}
-            >
-              <Hash className="h-3.5 w-3.5 shrink-0" />
-              <span>
-                🔤 کد ۳حرفی رسمی · <span className="font-mono">TRICODE</span> (
-                <span dir="ltr" className="font-mono ltr-num">
-                  {audit || trAudit
-                    ? `${trSettled.toLocaleString()} + ${trPending} PENDING`
-                    : 'LAL · BOS'}
-                </span>
-                )
-              </span>
-            </button>
+            {DATASET_MODES_ORDER.map((m) => {
+              const meta = DATASET_MODE_META[m];
+              const isSel = timeframe === m;
+              const mAud = auditsByMode[m] || (isSel ? audit : null);
+              return (
+                <button
+                  key={m}
+                  id={`btn-mode-${m.toLowerCase()}`}
+                  data-testid={`btn-mode-${m.toLowerCase()}`}
+                  type="button"
+                  onClick={() => onChangeTimeframe(m)}
+                  title={`${meta.short_fa} — ${meta.subtitle_fa} (تب: ${meta.primary_tab})`}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold flex items-center gap-1.5 transition-all ${
+                    isSel
+                      ? m === 'PLAYER_J1'
+                        ? 'bg-gradient-to-r from-emerald-400 via-teal-300 to-amber-200 text-slate-950 shadow-sm'
+                        : meta.is_differential
+                        ? 'bg-violet-600 text-white shadow-sm ring-1 ring-violet-300/70'
+                        : m === 'TRICODE'
+                        ? 'bg-indigo-600 text-white shadow-sm ring-1 ring-indigo-300/70'
+                        : 'bg-gradient-to-r from-orange-400 via-amber-300 to-yellow-200 text-slate-950 shadow-sm'
+                      : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  {renderModeIcon(m)}
+                  <span className="font-mono">{meta.short_fa}</span>
+                  <span className="hidden xl:inline text-[10px] opacity-90">
+                    ({mAud ? `${mAud.settled_rows.toLocaleString()}+${mAud.pending_rows}` : meta.subtitle_fa})
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-200">
+            {/* Compact 3-Engine Quick Switch in Top Bar */}
+            <div
+              data-testid="header-engine-quick-toggle"
+              className="inline-flex items-center gap-1 rounded-lg bg-slate-900 border border-slate-700 p-0.5"
+            >
+              <Cpu className="h-3.5 w-3.5 text-amber-300 mx-1" />
+              {(
+                [
+                  ['HYBRID_ASTRO_FORM', 'HYBRID ★'],
+                  ['PURE_ASTRO_94', 'PURE ASTRO'],
+                  ['CONTROL_FORM_ONLY', 'FORM ONLY'],
+                ] as const
+              ).map(([em, lbl]) => (
+                <button
+                  key={em}
+                  type="button"
+                  onClick={() => onChangeDecisionEngineMode(em)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-mono font-extrabold transition ${
+                    decisionEngineMode === em
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+
             <span
               data-testid="price-sync-status-pill"
               title={priceSyncTooltip}
@@ -208,41 +229,20 @@ export const HeaderBar: React.FC<Props> = ({
                   priceSyncHasError ? 'bg-rose-400' : 'bg-emerald-400 animate-pulse'
                 }`}
               />
-              <span>cdn.nba.com · Final + OT</span>
-              <span className="text-emerald-400/70">·</span>
-              <span>
-                تسویه تا{' '}
-                <b dir="ltr" className="font-mono ltr-num text-white">
-                  {latestSettledLabel}
-                </b>
-              </span>
-              {priceSyncStatus?.last_sync_et && (
-                <span
-                  dir="ltr"
-                  className="hidden 2xl:inline font-mono text-[10px] text-emerald-300/90"
-                >
-                  ({priceSyncStatus.last_sync_et.slice(11, 19)} ET)
-                </span>
-              )}
+              <span>cdn.nba.com · تسویه تا</span>
+              <b dir="ltr" className="font-mono ltr-num text-white">
+                {latestSettledLabel}
+              </b>
             </span>
 
-            <span className="hidden xl:inline-flex items-center gap-1 rounded-md bg-orange-950/90 border border-orange-500/40 px-2 py-0.5 text-orange-200 font-extrabold">
-              <span dir="ltr" className="font-mono">NBA · 30 Arenas</span>
-              <span>· بسکتبال NBA</span>
-            </span>
-
-            <span className="hidden 2xl:inline-flex items-center gap-1.5 rounded-md bg-slate-800/90 border border-slate-700 px-2.5 py-0.5 text-slate-200 font-semibold">
-              <span>UP = برد میزبان · DOWN = برد میهمان</span>
-              <span className="text-slate-500">|</span>
-              <span dir="ltr" className="font-mono text-amber-300">
-                Game_Date_ET &lt; Target · فاز ۱ تحقیقاتی (بدون کالشی)
-              </span>
+            <span className="hidden 2xl:inline-flex items-center gap-1 rounded-md bg-emerald-950/90 border border-emerald-500/40 px-2 py-0.5 text-emerald-200 font-extrabold">
+              <span dir="ltr" className="font-mono">NO_TRADE = 0 (100%)</span>
             </span>
           </div>
         </div>
       </div>
 
-      {/* Secondary Bar: 5 Tabs + Season Sync + Results Sync + Upload + Controls */}
+      {/* Secondary Bar: 5 Analytical Tabs + Unified 5-Tab Sync Button + Controls */}
       <div className="max-w-[1640px] mx-auto px-4 py-2 min-h-[56px] flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex items-center gap-1.5 flex-wrap">
           <button
@@ -253,7 +253,7 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('manual')}
           >
             <Filter className="h-3.5 w-3.5" />
-            <span>فیلتر دستی و AutoFilter (★)</span>
+            <span>فیلتر دستی و AutoFilter</span>
           </button>
 
           <button
@@ -286,7 +286,7 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('optimizer')}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>بهینه‌ساز اولویت ۹۴ ستون</span>
+            <span>بهینه‌ساز بدون نشت ۹۴ ستون</span>
           </button>
 
           <button
@@ -297,15 +297,84 @@ export const HeaderBar: React.FC<Props> = ({
             className={tabClass('daily_report')}
           >
             <BarChart3 className="h-3.5 w-3.5" />
-            <span>گزارش تحلیلی و مقایسه جمتریا</span>
+            <span>گزارش تحلیلی و مقایسه</span>
           </button>
 
           <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />
 
-          {/* Self-Night Inclusion Toggle (Manual Tab only; Auto/Weekly/Optimizer are always strictly Game_Date_ET < Target) */}
+          {/* Unified Read-Only 5-Tab Google Sheets + Live NBA CDN Sync Button (Mandatory Top-Bar Button) */}
+          <button
+            id="sync-all-5-sheets-btn"
+            data-testid="sync-sheets-btn"
+            type="button"
+            onClick={() => {
+              const hasUrl = Boolean(
+                sheetsConfig?.spreadsheet_url || activeProfile?.spreadsheet_url
+              );
+              if (hasUrl) onSync();
+              else onOpenSettings();
+            }}
+            disabled={isSyncing}
+            title="همگام‌سازی Read-Only هر ۵ تب ایزوله (PLAYER_J1, SCENARIO_C, SCENARIO_B, FULL_NAME, TRICODE) از Google Sheets + آشتی زنده بازی‌های Final از cdn.nba.com"
+            className="h-8 px-3 rounded-md text-xs font-extrabold border border-emerald-400 bg-gradient-to-r from-emerald-600 to-teal-600 text-white hover:from-emerald-700 hover:to-teal-700 shadow-2xs flex items-center gap-1.5 transition disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span>
+              {isSyncing
+                ? 'در حال همگام‌سازی ۵ تب + NBA CDN...'
+                : 'همگام‌سازی هر ۵ تب از Google Sheets + نتایج زنده NBA CDN'}
+            </span>
+          </button>
+
+          {/* Standalone NBA CDN Quick Results Check */}
+          {onSyncPrices && (
+            <button
+              id="sync-prices-btn"
+              data-testid="sync-prices-btn"
+              type="button"
+              onClick={onSyncPrices}
+              disabled={isSyncingPrices || !audit}
+              title={priceSyncTooltip}
+              className="h-8 px-2.5 rounded-md text-xs font-bold border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 flex items-center gap-1 transition disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 text-emerald-700 ${isSyncingPrices ? 'animate-spin' : ''}`}
+              />
+              <span className="hidden xl:inline">
+                {isSyncingPrices ? 'دریافت...' : 'فقط نتایج CDN'}
+              </span>
+            </button>
+          )}
+
+          {/* Direct 94/113-Col XLSX / CSV Upload for Active Mode */}
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".xlsx,.xlsm,.csv"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) onUploadFile(f);
+              e.target.value = '';
+            }}
+          />
+          <button
+            id="upload-xlsx-header-btn"
+            data-testid="upload-xlsx-header-btn"
+            type="button"
+            onClick={() => fileRef.current?.click()}
+            disabled={isUploading}
+            title={`آپلود مستقیم اکسل ۹۴/۱۱۳ ستونی در اسلات ایزوله حالت ${timeframe}`}
+            className="h-8 px-2.5 rounded-md text-xs font-semibold border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 flex items-center gap-1 transition disabled:opacity-50"
+          >
+            <FolderUp className="h-3.5 w-3.5 text-orange-600" />
+            <span className="hidden 2xl:inline">{isUploading ? '...' : 'آپلود اکسل'}</span>
+          </button>
+
+          {/* Self-Night Inclusion Toggle (Manual Tab only) */}
           <label
             htmlFor="include-today-switch"
-            className="flex items-center gap-1.5 cursor-pointer select-none px-1"
+            className="hidden xl:flex items-center gap-1.5 cursor-pointer select-none px-1"
             title="وقتی خاموش باشد، در فیلتر دستی هم منحصراً بازی‌های شب‌های قبل از تاریخ هدف (Game_Date_ET < Target) وارد استخر می‌شوند"
           >
             <button
@@ -325,120 +394,42 @@ export const HeaderBar: React.FC<Props> = ({
               />
             </button>
             <span className="text-[11px] text-slate-700 font-semibold whitespace-nowrap">
-              شمول بازی‌های همان شب
+              هم‌شب (دستی)
             </span>
           </label>
 
-          <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />
-
-          {/* Official NBA CDN Results Sync (`gameStatus == 3`, 7-cell surgical update) */}
-          {onSyncPrices && (
-            <button
-              id="sync-prices-btn"
-              data-testid="sync-prices-btn"
-              type="button"
-              onClick={onSyncPrices}
-              disabled={isSyncingPrices || !audit}
-              title={priceSyncTooltip}
-              className="h-8 px-2.5 rounded-md text-xs font-extrabold border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 flex items-center gap-1.5 transition disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 text-emerald-700 ${isSyncingPrices ? 'animate-spin' : ''}`}
-              />
-              <span>{isSyncingPrices ? 'دریافت نتایج...' : 'همگام‌سازی نتایج NBA'}</span>
-            </button>
-          )}
-
-          {/* Read-Only 5-Season 113-Column Google Sheets Sync (NBA_113COL_UPLOADER_TRICODE & NBA_113COL_UPLOADER_FULLNAME) */}
-          <button
-            id="sync-sheets-btn"
-            data-testid="sync-sheets-btn"
-            type="button"
-            onClick={() => {
-              const hasUrl = Boolean(
-                sheetsConfig?.spreadsheet_url || activeProfile?.spreadsheet_url
-              );
-              if (hasUrl) onSync();
-              else onOpenSettings();
-            }}
-            disabled={isSyncing}
-            title={
-              sheetsConfig?.spreadsheet_url || activeProfile?.spreadsheet_url
-                ? `به‌روزرسانی هم‌زمان دیتاست ۵ فصله ۱۱۳ ستونی (${
-                    sheetsConfig?.tricode_tab || 'NBA_113COL_UPLOADER_TRICODE'
-                  } و ${sheetsConfig?.fullname_tab || 'NBA_113COL_UPLOADER_FULLNAME'})`
-                : 'تنظیم لینک گوگل‌شیت ۵ فصله NBA در /app/data/sheets_config.json و به‌روزرسانی از شیت‌ها'
-            }
-            className="h-8 px-2.5 rounded-md text-xs font-extrabold border border-sky-300 bg-sky-50 text-sky-950 hover:bg-sky-100 flex items-center gap-1.5 transition disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 text-sky-700 ${isSyncing ? 'animate-spin' : ''}`}
-            />
-            <span>{isSyncing ? 'به‌روزرسانی شیت‌ها...' : 'به‌روزرسانی از شیت‌ها'}</span>
-          </button>
-
-          {/* Direct 94-Col XLSX / CSV Upload */}
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".xlsx,.xlsm,.csv"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) onUploadFile(f);
-              e.target.value = '';
-            }}
-          />
-          <button
-            id="upload-xlsx-header-btn"
-            data-testid="upload-xlsx-header-btn"
-            type="button"
-            onClick={() => fileRef.current?.click()}
-            disabled={isUploading}
-            title={`آپلود مستقیم اکسل ۹۴ ستونی برای حالت ${timeframe}`}
-            className={`h-8 px-2.5 rounded-md text-xs font-semibold border flex items-center gap-1 transition disabled:opacity-50 ${
-              !audit
-                ? 'border-orange-400 bg-orange-50 text-orange-950 hover:bg-orange-100 font-extrabold'
-                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-            }`}
-          >
-            <FolderUp className="h-3.5 w-3.5 text-orange-600" />
-            <span className="hidden lg:inline">{isUploading ? '...' : 'آپلود اکسل (.xlsx)'}</span>
-          </button>
-
-          {/* Global Expand / Collapse All Section Boxes Toggle */}
+          {/* Expand / Collapse All Boxes */}
           <button
             id="btn-toggle-all-boxes"
             data-testid="btn-toggle-all-boxes"
             type="button"
             onClick={toggleAllBoxes}
-            title="باز یا بسته کردن کشویی تمام باکس‌های صفحه"
-            className="h-8 px-2.5 rounded-md text-xs font-bold border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-800 flex items-center gap-1 transition whitespace-nowrap"
+            className="h-8 px-2 rounded-md text-xs font-bold border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-800 flex items-center gap-1 transition whitespace-nowrap"
           >
             {allExpanded ? (
               <>
-                <span>بستن باکس‌ها ▴</span>
+                <span className="hidden 2xl:inline">بستن باکس‌ها</span>
                 <ChevronUp className="h-3.5 w-3.5 text-slate-600" />
               </>
             ) : (
               <>
-                <span>باز کردن همه باکس‌ها ▾</span>
+                <span className="hidden 2xl:inline">باز کردن همه</span>
                 <ChevronDown className="h-3.5 w-3.5 text-slate-600" />
               </>
             )}
           </button>
 
-          {/* Dataset Profile Switcher & Audit Pill */}
+          {/* Dataset Profile & 5-Tab Settings Modal Button */}
           <button
             id="settings-header-btn"
             type="button"
             onClick={onOpenSettings}
-            title={`تنظیمات پروفایل دیتاست (${activeProfile?.name || 'NBA'})`}
+            title={`تنظیمات ۵ تب Google Sheets و پروفایل ایزوله (${activeProfile?.name || timeframe})`}
             className="h-8 px-2.5 rounded-md text-xs font-semibold border border-orange-200 bg-orange-50/50 hover:bg-orange-100/60 text-slate-800 flex items-center gap-1.5 transition"
           >
             <Settings className="h-3.5 w-3.5 text-orange-700" />
             <span dir="ltr" className="font-mono text-[11px] font-bold">
-              NBA · {timeframe} ·{' '}
+              {timeframe} ·{' '}
               {!audit ? 'EMPTY' : `${audit.settled_rows.toLocaleString()}+${audit.pending_rows}`}
             </span>
           </button>
@@ -449,12 +440,9 @@ export const HeaderBar: React.FC<Props> = ({
               target="_blank"
               rel="noopener noreferrer"
               title={`منبع Read-Only شیت گوگل: ${activeProfile.sheet_tab}`}
-              className="hidden 2xl:inline-flex h-8 px-2.5 rounded-md border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/70 text-emerald-900 text-[11px] font-semibold items-center gap-1 transition"
+              className="hidden 2xl:inline-flex h-8 px-2 rounded-md border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/70 text-emerald-900 text-[11px] font-semibold items-center gap-1 transition"
             >
               <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
-              <span dir="ltr" className="font-mono">
-                {activeProfile.sheet_tab}
-              </span>
               <ExternalLink className="h-3 w-3 text-emerald-600" />
             </a>
           )}
@@ -466,7 +454,6 @@ export const HeaderBar: React.FC<Props> = ({
               type="button"
               onClick={onLogout}
               disabled={isLoggingOut}
-              title="خروج امن و قفل مجدد برنامه"
               className="h-8 px-2.5 rounded-md text-xs font-bold border border-orange-300 bg-orange-50 hover:bg-orange-100 text-orange-950 flex items-center gap-1 transition whitespace-nowrap disabled:opacity-50"
             >
               <span>{isLoggingOut ? '...' : '🔒 خروج'}</span>
@@ -482,21 +469,22 @@ export const HeaderBar: React.FC<Props> = ({
               <h1 className="font-mono text-sm sm:text-base font-extrabold tracking-tight text-slate-900">
                 NBA-FILTER-PRIORITY
               </h1>
-              <span className="rounded bg-gradient-to-r from-slate-800 to-orange-700 text-orange-50 px-1.5 py-0.5 text-[10px] font-mono font-extrabold border border-orange-400/30">
-                NBA Basketball
-              </span>
               <span
                 className={`rounded text-white px-1.5 py-0.5 text-[10px] font-mono font-bold ${
-                  isTricode ? 'bg-indigo-700' : 'bg-orange-600'
+                  modeMeta.is_differential
+                    ? 'bg-emerald-700'
+                    : timeframe === 'TRICODE'
+                    ? 'bg-indigo-700'
+                    : 'bg-orange-600'
                 }`}
               >
-                {isTricode ? '94-COL TRICODE' : '94-COL FULL_NAME'}
+                {timeframe} {modeMeta.is_differential ? '· SIGN_RANGE' : '· 94-COL'}
               </span>
             </div>
             <div className="text-[10px] font-mono text-slate-500 flex items-center gap-1 mt-0.2 flex-wrap">
               {chainSteps.length > 0 ? (
                 <>
-                  {chainSteps.slice(0, 5).map((st, i) => (
+                  {chainSteps.slice(0, 4).map((st, i) => (
                     <React.Fragment key={`${st.col_key}-${i}`}>
                       <span className={i === 0 ? 'font-bold text-slate-800' : ''}>
                         {st.col_key.replace('ELE-', '')}
@@ -510,13 +498,9 @@ export const HeaderBar: React.FC<Props> = ({
                 </>
               ) : (
                 <>
-                  <span className="font-bold text-slate-800">REF-3</span>
+                  <span className="font-bold text-slate-800">{decisionEngineMode}</span>
                   <span>→</span>
-                  <span>DEG1/2/3</span>
-                  <span>→</span>
-                  <span>ASC/MC</span>
-                  <span>→</span>
-                  <span className="text-orange-700 font-extrabold">MIN-5</span>
+                  <span className="text-emerald-700 font-extrabold">100% COVERAGE</span>
                 </>
               )}
             </div>

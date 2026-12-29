@@ -15,6 +15,7 @@ import { api } from '../api';
 import {
   ChainStep,
   ColumnSchemaItem,
+  DATASET_MODE_META,
   EnsembleLeaderboardItem,
   EnsembleLeaderboardResponse,
   GematriaMode,
@@ -68,7 +69,7 @@ function stepsSignature(steps: ChainStep[] | undefined): string {
 
 export const PriorityOptimizerTab: React.FC<Props> = ({
   profileId,
-  timeframe = 'FULL_NAME',
+  timeframe = 'PLAYER_J1',
   targetDate,
   targetGameId,
   activeChain,
@@ -76,6 +77,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   onSaveChain,
   onNotify,
 }) => {
+  const modeMeta = DATASET_MODE_META[timeframe];
   const isTricode = timeframe === 'TRICODE';
   const [minSamples, setMinSamples] = useState<number>(activeChain?.min_samples ?? 5);
   const [maxSteps, setMaxSteps] = useState<number>(6);
@@ -107,9 +109,9 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
     setTargetWindow('train_2022_26');
   }, [timeframe, activeChain?.min_samples]);
 
-  const base1Id = isTricode ? 'nba-tricode-base-1' : 'nba-fullname-base-1';
-  const disc1Id = isTricode ? 'tricode_discovery_1' : 'fullname_discovery_1';
-  const disc2Id = isTricode ? 'tricode_discovery_2' : 'fullname_discovery_2';
+  const base1Id = modeMeta.base1_id;
+  const disc1Id = modeMeta.disc1_id;
+  const disc2Id = modeMeta.disc2_id;
 
   const base1Sig = useMemo(() => {
     const ch = chains.find((c) => c.id === base1Id);
@@ -230,7 +232,7 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
     const cand = pendingBase1Cand;
     await onSaveChain({
       chain_id: base1Id,
-      method_badge: isTricode ? 'NBA-TRICODE-BASE1' : 'NBA-FULLNAME-BASE1',
+      method_badge: `${modeMeta.badge_prefix}-BASE1`,
       order_mode: 'priority',
       min_samples: minSamples,
       steps: cand.steps,
@@ -242,10 +244,10 @@ export const PriorityOptimizerTab: React.FC<Props> = ({
   };
 
   const handleSaveToDiscoverySlot = async (cand: OptimizedChainCandidate, slotNum: 1 | 2) => {
-    const slotId = isTricode ? `tricode_discovery_${slotNum}` : `fullname_discovery_${slotNum}`;
+    const slotId = slotNum === 1 ? disc1Id : disc2Id;
     await onSaveChain({
       chain_id: slotId,
-      method_badge: isTricode ? `NBA-TRICODE-DISC-${slotNum}` : `NBA-FULLNAME-DISC-${slotNum}`,
+      method_badge: `${modeMeta.badge_prefix}-DISC-${slotNum}`,
       order_mode: 'priority',
       min_samples: minSamples,
       steps: cand.steps,

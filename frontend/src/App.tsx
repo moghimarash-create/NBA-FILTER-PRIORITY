@@ -10,6 +10,7 @@ import { PriorityFormulaPanel } from './components/PriorityFormulaPanel';
 import { PriorityOptimizerTab } from './components/PriorityOptimizerTab';
 import { ProfileSettingsModal } from './components/ProfileSettingsModal';
 import { StickyTargetNavBar } from './components/StickyTargetNavBar';
+import { WalkForward3TierDashboard } from './components/WalkForward3TierDashboard';
 import { WeeklyScheduleTab } from './components/WeeklyScheduleTab';
 import {
   ActiveTab,
@@ -17,14 +18,20 @@ import {
   ChainStep,
   ColumnDefaultTolerance,
   ColumnSchemaItem,
+  DATASET_MODE_META,
+  DATASET_MODES_ORDER,
   DatasetAudit,
+  DatasetMode,
   DatasetProfile,
+  DecisionEngineMode,
   GematriaMode,
   ManualDayResponse,
   ManualFilterInput,
   PriceSyncStatus,
   PriorityChain,
   SheetsConfig,
+  SheetsSyncResponse,
+  WalkForwardDashboardResponse,
   WeeklyScheduleResponse,
 } from './types';
 
@@ -33,6 +40,15 @@ interface WorkingChainDraft {
   steps: ChainStep[];
   order_mode: 'priority' | 'largest_freq';
 }
+
+export const LOCKED_NBA_DIFF_BASE1_STEPS: ChainStep[] = [
+  { col_key: 'Net_BCD_Total', mode: 'sign_range', tolerance: 0, enabled: true },
+  { col_key: 'BCD_Phase', mode: 'exact', tolerance: 0, enabled: true },
+  { col_key: 'Channel_B_Score', mode: 'sign_range', tolerance: 0, enabled: true },
+  { col_key: 'Channel_C_Score', mode: 'sign_range', tolerance: 0, enabled: true },
+  { col_key: 'Net_Polarity', mode: 'sign_range', tolerance: 0, enabled: true },
+  { col_key: 'Ruler_Sync', mode: 'exact', tolerance: 0, enabled: true },
+];
 
 export const LOCKED_NBA_BASE1_STEPS: ChainStep[] = [
   { col_key: 'DAY', mode: 'exact', tolerance: 0, enabled: true },
@@ -43,23 +59,44 @@ export const LOCKED_NBA_BASE1_STEPS: ChainStep[] = [
   { col_key: 'Channel_C_Score', mode: 'range', tolerance: 10.5, enabled: true },
 ];
 
+function inferModeFromProfile(prof?: DatasetProfile | null, pid?: string): DatasetMode {
+  const m = (prof?.dataset_mode || prof?.gematria_mode || '') as DatasetMode;
+  if (DATASET_MODES_ORDER.includes(m)) return m;
+  const id = (prof?.id || pid || '').toLowerCase();
+  if (id.includes('player_j1')) return 'PLAYER_J1';
+  if (id.includes('scenario_c')) return 'SCENARIO_C';
+  if (id.includes('scenario_b')) return 'SCENARIO_B';
+  if (id.includes('tricode')) return 'TRICODE';
+  if (id.includes('fullname')) return 'FULL_NAME';
+  return 'PLAYER_J1';
+}
+
 export const App: React.FC = () => {
   const emptyUploadInputRef = useRef<HTMLInputElement | null>(null);
-  const [timeframe, setTimeframe] = useState<GematriaMode>('FULL_NAME');
+  const [timeframe, setTimeframe] = useState<GematriaMode>('PLAYER_J1');
+  const [decisionEngineMode, setDecisionEngineMode] =
+    useState<DecisionEngineMode>('HYBRID_ASTRO_FORM');
   const [activeTab, setActiveTab] = useState<ActiveTab>('manual');
   const [allColumns, setAllColumns] = useState<ColumnSchemaItem[]>([]);
 
   const [profiles, setProfiles] = useState<DatasetProfile[]>([]);
   const [sheetsConfig, setSheetsConfig] = useState<SheetsConfig | null>(null);
-  const [activeProfileId, setActiveProfileId] = useState<string>('nba_fullname');
+  const [activeProfileId, setActiveProfileId] = useState<string>('nba_player_j1');
   const [audit, setAudit] = useState<DatasetAudit | null>(null);
-  const [fullnameAudit, setFullnameAudit] = useState<DatasetAudit | null>(null);
-  const [tricodeAudit, setTricodeAudit] = useState<DatasetAudit | null>(null);
+  const [auditsByMode, setAuditsByMode] = useState<Partial<Record<DatasetMode, DatasetAudit | null>>>(
+    {}
+  );
   const [hasServiceAccountEnv, setHasServiceAccountEnv] = useState<boolean>(false);
 
-  // Header switch: شمول بازی‌های همان شب (Manual Tab only; Auto/Weekly/Optimizer are strictly Game_Date_ET < Target)
+  // Top Walk-Forward 3-Tier (100% Coverage, NO_TRADE=0) & PENDING Decision Desk states
+  const [wfDashboard, setWfDashboard] = useState<WalkForwardDashboardResponse | null>(null);
+  const [isLoadingWf, setIsLoadingWf] = useState<boolean>(false);
+  const [selectedPendingDate, setSelectedPendingDate] = useState<string>('');
+  const [isDiscoveringChains, setIsDiscoveringChains] = useState<boolean>(false);
+
+  // Header switch: شمول بازی‌های همان شب (Manual Tab only)
   const [includeToday, setIncludeToday] = useState<boolean>(false);
-  const [targetDate, setTargetDate] = useState<string>('2026-12-25');
+  const [targetDate, setTargetDate] = useState<string>('2026-12-28');
   const [targetGameId, setTargetGameId] = useState<string>('');
 
   // Tab 1: فیلتر دستی و Excel AutoFilter states
@@ -71,23 +108,34 @@ export const App: React.FC = () => {
   const [page, setPage] = useState<number>(1);
   const [manualData, setManualData] = useState<ManualDayResponse | null>(null);
 
-  // Priority Chains, Empirical Column Defaults & Live Working Draft states
-  const [chainsByTf, setChainsByTf] = useState<Record<GematriaMode, PriorityChain[]>>({
+  // Isolated 5-Mode Priority Chains & Empirical Column Defaults
+  const [chainsByTf, setChainsByTf] = useState<Record<DatasetMode, PriorityChain[]>>({
+    PLAYER_J1: [],
+    SCENARIO_C: [],
+    SCENARIO_B: [],
     FULL_NAME: [],
     TRICODE: [],
   });
   const [colDefaultsByTf, setColDefaultsByTf] = useState<
-    Record<GematriaMode, Record<string, ColumnDefaultTolerance>>
+    Record<DatasetMode, Record<string, ColumnDefaultTolerance>>
   >({
+    PLAYER_J1: {},
+    SCENARIO_C: {},
+    SCENARIO_B: {},
     FULL_NAME: {},
     TRICODE: {},
   });
-  const [activeChainIdByTf, setActiveChainIdByTf] = useState<Record<GematriaMode, string>>({
-    FULL_NAME: 'ens_ref3_aligned',
-    TRICODE: 'tricode_ens_ref3_aligned',
+  const [activeChainIdByTf, setActiveChainIdByTf] = useState<Record<DatasetMode, string>>({
+    PLAYER_J1: DATASET_MODE_META.PLAYER_J1.default_ensemble_id,
+    SCENARIO_C: DATASET_MODE_META.SCENARIO_C.default_ensemble_id,
+    SCENARIO_B: DATASET_MODE_META.SCENARIO_B.default_ensemble_id,
+    FULL_NAME: DATASET_MODE_META.FULL_NAME.default_ensemble_id,
+    TRICODE: DATASET_MODE_META.TRICODE.default_ensemble_id,
   });
   const [chains, setChains] = useState<PriorityChain[]>([]);
-  const [activeChainId, setActiveChainId] = useState<string>('ens_ref3_aligned');
+  const [activeChainId, setActiveChainId] = useState<string>(
+    DATASET_MODE_META.PLAYER_J1.default_ensemble_id
+  );
   const [workingDraft, setWorkingDraft] = useState<WorkingChainDraft | null>(null);
   const [minSamples, setMinSamples] = useState<number>(5);
   const [autoData, setAutoData] = useState<AutoRunResponse | null>(null);
@@ -96,7 +144,7 @@ export const App: React.FC = () => {
   const [includePending52, setIncludePending52] = useState<boolean>(true);
   const [weeklyData, setWeeklyData] = useState<WeeklyScheduleResponse | null>(null);
 
-  // Dual-Tab 5-Season Google Sheets Sync / Upload / Settings / Auth Lock & NBA CDN Results Sync states
+  // 5-Tab Google Sheets + Live NBA CDN Sync / Upload / Settings / Auth states
   const [isSyncing, setIsSyncing] = useState(false);
   const [isSyncingPrices, setIsSyncingPrices] = useState(false);
   const [priceSyncStatus, setPriceSyncStatus] = useState<PriceSyncStatus | null>(null);
@@ -111,7 +159,7 @@ export const App: React.FC = () => {
     setToast({ msg, isError });
     setTimeout(() => {
       setToast((prev) => (prev?.msg === msg ? null : prev));
-    }, 5500);
+    }, 6000);
   }, []);
 
   const refreshPriceStatus = useCallback(async () => {
@@ -148,6 +196,51 @@ export const App: React.FC = () => {
     [audit, resolveFirstGameForDate]
   );
 
+  const refreshWalkForwardDashboard = useCallback(
+    async (
+      overrideMode?: DatasetMode,
+      overrideProfileId?: string,
+      overrideEngine?: DecisionEngineMode,
+      overridePendingDate?: string
+    ) => {
+      const effMode = overrideMode || timeframe;
+      const effPid = overrideProfileId || activeProfileId;
+      const effEng = overrideEngine || decisionEngineMode;
+      const effPDate =
+        overridePendingDate !== undefined ? overridePendingDate : selectedPendingDate;
+      setIsLoadingWf(true);
+      try {
+        const res = await api.getWalkForwardDashboard({
+          timeframe: effMode,
+          dataset_mode: effMode,
+          profile_id: effPid,
+          decision_engine_mode: effEng,
+          pending_date: effPDate || undefined,
+          pending_limit: 80,
+        });
+        setWfDashboard(res);
+      } catch {
+        setWfDashboard(null);
+      } finally {
+        setIsLoadingWf(false);
+      }
+    },
+    [timeframe, activeProfileId, decisionEngineMode, selectedPendingDate]
+  );
+
+  const handleChangeDecisionEngineMode = useCallback(
+    async (nextEngine: DecisionEngineMode) => {
+      setDecisionEngineMode(nextEngine);
+      try {
+        await api.setDecisionEngine(nextEngine);
+        await refreshWalkForwardDashboard(timeframe, activeProfileId, nextEngine);
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : 'خطا در تغییر موتور تصمیم‌گیری', true);
+      }
+    },
+    [timeframe, activeProfileId, refreshWalkForwardDashboard, notify]
+  );
+
   const handleSwitchTimeframe = useCallback(
     async (nextTf: GematriaMode, explicitTargetDate?: string) => {
       if (nextTf === timeframe) {
@@ -157,11 +250,12 @@ export const App: React.FC = () => {
         return;
       }
       try {
-        const nextProfileId = nextTf === 'TRICODE' ? 'nba_tricode' : 'nba_fullname';
+        const nextProfileId = DATASET_MODE_META[nextTf].profile_id;
         const [chainRes, auditRes] = await Promise.all([
           api.getPriorityChains(nextTf, nextProfileId),
           api.getAudit(nextTf).catch(() => null),
         ]);
+        api.activateProfile(nextProfileId).catch(() => null);
 
         const tfChains = chainRes.chains;
         const tfActiveId = chainRes.active_chain_id;
@@ -176,9 +270,7 @@ export const App: React.FC = () => {
             [nextTf]: chainRes.column_defaults || {},
           }));
         }
-
-        if (nextTf === 'FULL_NAME') setFullnameAudit(nextAudit);
-        else setTricodeAudit(nextAudit);
+        setAuditsByMode((prev) => ({ ...prev, [nextTf]: nextAudit }));
 
         const nextDate =
           explicitTargetDate ||
@@ -204,48 +296,97 @@ export const App: React.FC = () => {
           setWeeklyData(null);
           setManualData(null);
         }
+        await refreshWalkForwardDashboard(nextTf, nextProfileId, decisionEngineMode);
       } catch (err: unknown) {
-        notify(err instanceof Error ? err.message : 'خطا در تغییر حالت جمتریا', true);
+        notify(err instanceof Error ? err.message : 'خطا در تغییر حالت دیتاست', true);
       }
     },
-    [timeframe, targetDate, targetGameId, handleSelectTargetGame, resolveFirstGameForDate, notify]
+    [
+      timeframe,
+      targetDate,
+      targetGameId,
+      decisionEngineMode,
+      handleSelectTargetGame,
+      resolveFirstGameForDate,
+      refreshWalkForwardDashboard,
+      notify,
+    ]
   );
 
   const loadInitial = useCallback(async () => {
     try {
-      const [schemaRes, profRes, fnChainRes, trChainRes, authRes, psRes, fnAudRes, trAudRes] =
-        await Promise.all([
-          api.getSchema(),
-          api.getProfiles('FULL_NAME'),
-          api.getPriorityChains('FULL_NAME', 'nba_fullname'),
-          api.getPriorityChains('TRICODE', 'nba_tricode'),
-          api.getAuthStatus().catch(() => ({ auth_enabled: false, authenticated: true })),
-          api.getPriceSyncStatus().catch(() => null),
-          api.getAudit('FULL_NAME').catch(() => null),
-          api.getAudit('TRICODE').catch(() => null),
-        ]);
+      const [schemaRes, profRes, authRes, psRes] = await Promise.all([
+        api.getSchema(),
+        api.getProfiles('PLAYER_J1'),
+        api.getAuthStatus().catch(() => ({ auth_enabled: false, authenticated: true })),
+        api.getPriceSyncStatus().catch(() => null),
+      ]);
 
       setAuthEnabled(Boolean(authRes.auth_enabled));
       if (psRes?.price_sync) {
         setPriceSyncStatus(psRes.price_sync);
       }
-      setAllColumns(schemaRes.columns);
+      const mergedCols = [...schemaRes.columns, ...(schemaRes.derived_columns || [])];
+      setAllColumns(mergedCols);
       setProfiles(profRes.profiles);
       setSheetsConfig(profRes.sheets_config || null);
       setHasServiceAccountEnv(profRes.has_service_account_env);
+      const initEngine = profRes.decision_engine_mode || 'HYBRID_ASTRO_FORM';
+      setDecisionEngineMode(initEngine);
 
-      const fnAudit = fnAudRes?.audit || profRes.active_audit || null;
-      const trAudit = trAudRes?.audit || null;
-      setFullnameAudit(fnAudit);
-      setTricodeAudit(trAudit);
+      // Load chains and audits for all 5 isolated DatasetModes in parallel
+      const modeBundles = await Promise.all(
+        DATASET_MODES_ORDER.map(async (m) => {
+          const pid = DATASET_MODE_META[m].profile_id;
+          const [chRes, audRes] = await Promise.all([
+            api.getPriorityChains(m, pid),
+            api.getAudit(m).catch(() => null),
+          ]);
+          return { mode: m, chRes, aud: audRes?.audit || null };
+        })
+      );
 
-      setTimeframe('FULL_NAME');
-      setActiveProfileId('nba_fullname');
-      if (fnAudit) {
-        setAudit(fnAudit);
-        const initDate = fnAudit.last_settled_date || fnAudit.max_date || '2026-12-25';
+      const nextChainsMap = {} as Record<DatasetMode, PriorityChain[]>;
+      const nextDefaultsMap = {} as Record<DatasetMode, Record<string, ColumnDefaultTolerance>>;
+      const nextActiveIdsMap = {} as Record<DatasetMode, string>;
+      const nextAuditsMap: Partial<Record<DatasetMode, DatasetAudit | null>> = {};
+
+      for (const b of modeBundles) {
+        nextChainsMap[b.mode] = b.chRes.chains;
+        nextDefaultsMap[b.mode] = b.chRes.column_defaults || {};
+        nextActiveIdsMap[b.mode] = b.chRes.active_chain_id;
+        nextAuditsMap[b.mode] = b.aud;
+      }
+
+      setChainsByTf(nextChainsMap);
+      setColDefaultsByTf(nextDefaultsMap);
+      setActiveChainIdByTf(nextActiveIdsMap);
+      setAuditsByMode(nextAuditsMap);
+
+      // Default to PLAYER_J1 ★ (if PLAYER_J1 has parquet or no tab has parquet yet; else still default to PLAYER_J1 ★)
+      const initMode: DatasetMode = 'PLAYER_J1';
+      const initPid = DATASET_MODE_META[initMode].profile_id;
+      const initAudit = nextAuditsMap[initMode] || null;
+      const initChains = nextChainsMap[initMode] || [];
+      const initActiveChainId = nextActiveIdsMap[initMode];
+      const initActiveChain = initChains.find((c) => c.id === initActiveChainId) || initChains[0];
+
+      setTimeframe(initMode);
+      setActiveProfileId(initPid);
+      setChains(initChains);
+      setActiveChainId(initActiveChainId);
+      setWorkingDraft(null);
+      setMinSamples(initActiveChain?.min_samples ?? 5);
+
+      if (initAudit) {
+        setAudit(initAudit);
+        const initDate =
+          initAudit.first_pending_date ||
+          initAudit.last_settled_date ||
+          initAudit.max_date ||
+          '2026-12-29';
         setTargetDate(initDate);
-        setTargetGameId(resolveFirstGameForDate(fnAudit, initDate));
+        setTargetGameId(resolveFirstGameForDate(initAudit, initDate));
       } else {
         setAudit(null);
         setAutoData(null);
@@ -253,22 +394,16 @@ export const App: React.FC = () => {
         setManualData(null);
       }
 
-      setChainsByTf({
-        FULL_NAME: fnChainRes.chains,
-        TRICODE: trChainRes.chains,
-      });
-      setColDefaultsByTf({
-        FULL_NAME: fnChainRes.column_defaults || {},
-        TRICODE: trChainRes.column_defaults || {},
-      });
-      setActiveChainIdByTf({
-        FULL_NAME: fnChainRes.active_chain_id,
-        TRICODE: trChainRes.active_chain_id,
-      });
-      setChains(fnChainRes.chains);
-      setActiveChainId(fnChainRes.active_chain_id);
-      setWorkingDraft(null);
-      setMinSamples(fnChainRes.active_chain?.min_samples ?? 5);
+      const wfRes = await api
+        .getWalkForwardDashboard({
+          timeframe: initMode,
+          dataset_mode: initMode,
+          profile_id: initPid,
+          decision_engine_mode: initEngine,
+          pending_limit: 80,
+        })
+        .catch(() => null);
+      setWfDashboard(wfRes);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در راه‌اندازی اولیه', true);
     }
@@ -283,13 +418,19 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [refreshPriceStatus]);
 
+  useEffect(() => {
+    refreshWalkForwardDashboard();
+  }, [refreshWalkForwardDashboard]);
+
   const activeChain = chains.find((c) => c.id === activeChainId) || chains[0] || null;
 
   const starterBuiltinSteps = useMemo(() => {
     const base = chains.find((c) => c.locked_builtin && !c.is_ensemble) || chains[0];
     if (base?.steps && base.steps.length > 0) return base.steps;
-    return LOCKED_NBA_BASE1_STEPS;
-  }, [chains]);
+    return DATASET_MODE_META[timeframe].is_differential
+      ? LOCKED_NBA_DIFF_BASE1_STEPS
+      : LOCKED_NBA_BASE1_STEPS;
+  }, [chains, timeframe]);
 
   const effectiveSteps = useMemo<ChainStep[]>(() => {
     if (!activeChain || activeChain.is_ensemble) return [];
@@ -451,6 +592,7 @@ export const App: React.FC = () => {
         nextDayFilter = 'TARGET_DAY';
         continue;
       }
+      if (st.col_key === 'Net_BCD_Total') continue; // Derived in-memory column
       if (st.tolerance > 0) {
         nextFilters.push({
           col_key: st.col_key,
@@ -486,51 +628,73 @@ export const App: React.FC = () => {
   }, [autoData, activeChain?.is_ensemble, extraCols, notify]);
 
   const applySheetsSyncPayload = useCallback(
-    async (res: {
-      message?: string;
-      price_sync?: PriceSyncStatus;
-      sheets_config?: SheetsConfig;
-      profiles_state?: { profiles: DatasetProfile[]; sheets_config?: SheetsConfig };
-      fullname_audit?: DatasetAudit | null;
-      tricode_audit?: DatasetAudit | null;
-    }) => {
+    async (res: SheetsSyncResponse) => {
       if (res.price_sync) setPriceSyncStatus(res.price_sync);
       if (res.sheets_config) setSheetsConfig(res.sheets_config);
       else if (res.profiles_state?.sheets_config) setSheetsConfig(res.profiles_state.sheets_config);
       if (res.profiles_state?.profiles) setProfiles(res.profiles_state.profiles);
-      if (res.fullname_audit) setFullnameAudit(res.fullname_audit);
-      if (res.tricode_audit) setTricodeAudit(res.tricode_audit);
 
-      const activeAud = timeframe === 'TRICODE' ? res.tricode_audit : res.fullname_audit;
+      const mergedAudits: Partial<Record<DatasetMode, DatasetAudit | null>> = {
+        ...auditsByMode,
+        ...(res.per_mode_audits || {}),
+      };
+      if (res.player_j1_audit) mergedAudits.PLAYER_J1 = res.player_j1_audit;
+      if (res.scenario_c_audit) mergedAudits.SCENARIO_C = res.scenario_c_audit;
+      if (res.scenario_b_audit) mergedAudits.SCENARIO_B = res.scenario_b_audit;
+      if (res.fullname_audit) mergedAudits.FULL_NAME = res.fullname_audit;
+      if (res.tricode_audit) mergedAudits.TRICODE = res.tricode_audit;
+      setAuditsByMode(mergedAudits);
+
+      const activeAud = mergedAudits[timeframe] || null;
       if (activeAud) {
         setAudit(activeAud);
-        const nextDate = activeAud.last_settled_date || activeAud.max_date || targetDate;
+        const nextDate =
+          activeAud.first_pending_date ||
+          activeAud.last_settled_date ||
+          activeAud.max_date ||
+          targetDate;
         setTargetDate(nextDate);
         setTargetGameId(resolveFirstGameForDate(activeAud, nextDate));
       }
 
-      const [fnCh, trCh] = await Promise.all([
-        api.getPriorityChains('FULL_NAME', 'nba_fullname'),
-        api.getPriorityChains('TRICODE', 'nba_tricode'),
-      ]);
-      setChainsByTf({ FULL_NAME: fnCh.chains, TRICODE: trCh.chains });
-      setColDefaultsByTf({
-        FULL_NAME: fnCh.column_defaults || {},
-        TRICODE: trCh.column_defaults || {},
-      });
-      setChains(timeframe === 'TRICODE' ? trCh.chains : fnCh.chains);
+      const chainBundles = await Promise.all(
+        DATASET_MODES_ORDER.map(async (m) => ({
+          mode: m,
+          chRes: await api.getPriorityChains(m, DATASET_MODE_META[m].profile_id),
+        }))
+      );
+      const nextChMap = {} as Record<DatasetMode, PriorityChain[]>;
+      const nextDefMap = {} as Record<DatasetMode, Record<string, ColumnDefaultTolerance>>;
+      for (const b of chainBundles) {
+        nextChMap[b.mode] = b.chRes.chains;
+        nextDefMap[b.mode] = b.chRes.column_defaults || {};
+      }
+      setChainsByTf(nextChMap);
+      setColDefaultsByTf(nextDefMap);
+      setChains(nextChMap[timeframe] || []);
+
+      await refreshWalkForwardDashboard(timeframe, activeProfileId, decisionEngineMode);
       if (res.message) notify(res.message);
     },
-    [timeframe, targetDate, resolveFirstGameForDate, notify]
+    [
+      auditsByMode,
+      timeframe,
+      activeProfileId,
+      decisionEngineMode,
+      targetDate,
+      resolveFirstGameForDate,
+      refreshWalkForwardDashboard,
+      notify,
+    ]
   );
 
   const handleSyncSheets = async () => {
     setIsSyncing(true);
     try {
-      const res = await api.syncSheets();
+      const res = await api.syncAllSheetsAndNbaCdn({ reconcile_nba_cdn: true });
       await applySheetsSyncPayload(res);
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'خطا در به‌روزرسانی ۵ فصله از شیت‌ها', true);
+      notify(err instanceof Error ? err.message : 'خطا در همگام‌سازی هر ۵ تب از Google Sheets', true);
     } finally {
       setIsSyncing(false);
     }
@@ -538,6 +702,9 @@ export const App: React.FC = () => {
 
   const handleSaveSheetsConfig = async (payload: {
     spreadsheet_url: string;
+    player_j1_tab: string;
+    scenario_c_tab: string;
+    scenario_b_tab: string;
     fullname_tab: string;
     tricode_tab: string;
     sync_now: boolean;
@@ -553,13 +720,52 @@ export const App: React.FC = () => {
       if (res.sync_result) {
         await applySheetsSyncPayload(res.sync_result);
       } else {
-        notify('تنظیمات گوگل‌شیت ۵ فصله در /app/data/sheets_config.json ذخیره شد.');
+        notify('تنظیمات ۵ تب گوگل‌شیت در /app/data/sheets_config.json ذخیره شد.');
       }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در ذخیره یا همگام‌سازی شیت‌ها', true);
       throw err;
     } finally {
       setIsSyncing(false);
+    }
+  };
+
+  const handleDiscoverAndLock = async (modeTarget: DatasetMode | 'ALL') => {
+    setIsDiscoveringChains(true);
+    try {
+      const res = await api.discoverAndLockChains({
+        mode: modeTarget,
+        min_samples: minSamples,
+        max_steps: 6,
+      });
+      const chainBundles = await Promise.all(
+        DATASET_MODES_ORDER.map(async (m) => ({
+          mode: m,
+          chRes: await api.getPriorityChains(m, DATASET_MODE_META[m].profile_id),
+        }))
+      );
+      const nextChMap = {} as Record<DatasetMode, PriorityChain[]>;
+      const nextDefMap = {} as Record<DatasetMode, Record<string, ColumnDefaultTolerance>>;
+      const nextActMap = {} as Record<DatasetMode, string>;
+      for (const b of chainBundles) {
+        nextChMap[b.mode] = b.chRes.chains;
+        nextDefMap[b.mode] = b.chRes.column_defaults || {};
+        nextActMap[b.mode] = b.chRes.active_chain_id;
+      }
+      setChainsByTf(nextChMap);
+      setColDefaultsByTf(nextDefMap);
+      setActiveChainIdByTf(nextActMap);
+      setChains(nextChMap[timeframe]);
+      setActiveChainId(nextActMap[timeframe]);
+      setWorkingDraft(null);
+      await refreshWalkForwardDashboard(timeframe, activeProfileId, decisionEngineMode);
+      notify(
+        `کشف و قفل زنجیره‌های بدون نشت (Train < ${res.train_cutoff_date}, Selection Bias = 0) برای [${res.locked_modes.join(', ')}] انجام شد.`
+      );
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'خطا در کشف و قفل زنجیره‌ها', true);
+    } finally {
+      setIsDiscoveringChains(false);
     }
   };
 
@@ -570,15 +776,22 @@ export const App: React.FC = () => {
       if (res.price_sync) {
         setPriceSyncStatus(res.price_sync);
       }
-      const [fnAud, trAud] = await Promise.all([
-        api.getAudit('FULL_NAME').catch(() => null),
-        api.getAudit('TRICODE').catch(() => null),
+      const audBundles = await Promise.all(
+        DATASET_MODES_ORDER.map(async (m) => ({
+          mode: m,
+          aud: (await api.getAudit(m).catch(() => null))?.audit || null,
+        }))
+      );
+      const nextAudMap: Partial<Record<DatasetMode, DatasetAudit | null>> = {};
+      for (const b of audBundles) nextAudMap[b.mode] = b.aud;
+      setAuditsByMode(nextAudMap);
+      if (nextAudMap[timeframe]) setAudit(nextAudMap[timeframe] || null);
+      await Promise.all([
+        refreshWalkForwardDashboard(),
+        refreshAuto(),
+        refreshWeekly(),
+        refreshManual(),
       ]);
-      if (fnAud?.audit) setFullnameAudit(fnAud.audit);
-      if (trAud?.audit) setTricodeAudit(trAud.audit);
-      const curAud = timeframe === 'TRICODE' ? trAud?.audit : fnAud?.audit;
-      if (curAud) setAudit(curAud);
-      await Promise.all([refreshAuto(), refreshWeekly(), refreshManual()]);
       notify(res.message);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'خطا در همگام‌سازی نتایج رسمی NBA', true);
@@ -592,10 +805,13 @@ export const App: React.FC = () => {
     try {
       const res = await api.uploadDataset(activeProfileId, file);
       setAudit(res.audit);
-      if (timeframe === 'TRICODE') setTricodeAudit(res.audit);
-      else setFullnameAudit(res.audit);
+      setAuditsByMode((prev) => ({ ...prev, [timeframe]: res.audit }));
       setProfiles((prev) => prev.map((p) => (p.id === res.profile.id ? res.profile : p)));
-      const nextDate = res.audit.last_settled_date || res.audit.max_date || targetDate;
+      const nextDate =
+        res.audit.first_pending_date ||
+        res.audit.last_settled_date ||
+        res.audit.max_date ||
+        targetDate;
       setTargetDate(nextDate);
       setTargetGameId(resolveFirstGameForDate(res.audit, nextDate));
 
@@ -604,9 +820,10 @@ export const App: React.FC = () => {
         ...prev,
         [timeframe]: chRes.column_defaults || {},
       }));
+      await refreshWalkForwardDashboard(timeframe, activeProfileId, decisionEngineMode);
       notify(res.message);
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'خطا در آپلود فایل اکسل ۹۴ ستونی NBA', true);
+      notify(err instanceof Error ? err.message : 'خطا در آپلود فایل اکسل NBA', true);
     } finally {
       setIsUploading(false);
     }
@@ -638,12 +855,13 @@ export const App: React.FC = () => {
         setChains(res.chains);
         setActiveChainId(res.active_chain_id);
         setMinSamples(res.active_chain?.min_samples ?? 5);
+        await refreshWalkForwardDashboard(timeframe, activeProfileId, decisionEngineMode);
       } catch (err: unknown) {
         notify(err instanceof Error ? err.message : 'خطا در ذخیره فرمول اولویت', true);
         throw err;
       }
     },
-    [timeframe, notify]
+    [timeframe, activeProfileId, decisionEngineMode, refreshWalkForwardDashboard, notify]
   );
 
   const handleUpdateWorkingChain = useCallback(
@@ -746,10 +964,10 @@ export const App: React.FC = () => {
       <div dir="rtl" className="min-h-[100dvh] flex flex-col bg-[#F8FAFC] text-slate-900">
         {toast && (
           <div
-            className={`fixed bottom-4 left-4 z-50 max-w-md px-3.5 py-2.5 rounded-lg border shadow-lg text-xs font-bold flex items-center justify-between gap-3 ${
+            className={`fixed bottom-4 left-4 z-50 max-w-lg px-3.5 py-2.5 rounded-lg border shadow-lg text-xs font-bold flex items-center justify-between gap-3 ${
               toast.isError
                 ? 'bg-rose-50 border-rose-300 text-rose-800'
-                : 'bg-white border-orange-300 text-slate-800'
+                : 'bg-white border-emerald-400 text-slate-800'
             }`}
           >
             <span>{toast.msg}</span>
@@ -766,6 +984,8 @@ export const App: React.FC = () => {
         <HeaderBar
           timeframe={timeframe}
           onChangeTimeframe={(tf) => handleSwitchTimeframe(tf)}
+          decisionEngineMode={decisionEngineMode}
+          onChangeDecisionEngineMode={handleChangeDecisionEngineMode}
           activeTab={activeTab}
           onChangeTab={setActiveTab}
           includeToday={includeToday}
@@ -784,8 +1004,7 @@ export const App: React.FC = () => {
           onOpenSettings={() => setSettingsOpen(true)}
           activeProfile={activeProfile}
           audit={audit}
-          fullnameAudit={fullnameAudit}
-          tricodeAudit={tricodeAudit}
+          auditsByMode={auditsByMode}
           activeChain={effectiveActiveChain}
           authEnabled={authEnabled}
           onLogout={handleLogout}
@@ -796,29 +1015,28 @@ export const App: React.FC = () => {
           {!audit && (
             <section
               data-testid="nba-empty-db-banner"
-              className="rounded-xl border border-orange-300 bg-gradient-to-l from-slate-950 via-slate-900 to-indigo-950 text-slate-100 p-4 shadow-sm flex flex-wrap items-center justify-between gap-4"
+              className="rounded-xl border border-emerald-400 bg-gradient-to-l from-slate-950 via-slate-900 to-indigo-950 text-slate-100 p-4 shadow-sm flex flex-wrap items-center justify-between gap-4"
             >
               <div className="space-y-1">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-orange-400/20 border border-orange-300/50 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-200">
-                    <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-                    <span>NBA Basketball · فاز ۱ تحقیقاتی ۵ فصله (بدون کالشی)</span>
-                  </span>
-                  <span dir="ltr" className="font-mono text-[11px] text-slate-300">
-                    FULL_NAME vs TRICODE · 113-Col 5-Season Workbench · 30 Host Stadiums
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-400/20 border border-emerald-300/50 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-200">
+                    <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                    <span>NBA Basketball · ۵ حالت ایزوله Google Sheets · NO_TRADE = 0 (100%)</span>
                   </span>
                 </div>
                 <h2 className="text-sm sm:text-base font-extrabold text-white">
-                  دیتابیس ۵ فصله بسکتبال NBA آماده «به‌روزرسانی از شیت‌ها» یا آپلود مستقیم اکسل است
+                  اسلات ایزوله حالت <span className="font-mono text-amber-300">{timeframe}</span> آماده همگام‌سازی ۵ تب از Google Sheets است
                 </h2>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  با کلیک روی «به‌روزرسانی از شیت‌ها» هر دو تب ۱۱۳ ستونی ۵ فصله{' '}
-                  <b className="font-mono text-indigo-300">NBA_113COL_UPLOADER_TRICODE</b> و{' '}
-                  <b className="font-mono text-orange-300">NBA_113COL_UPLOADER_FULLNAME</b> به شکل اتمیک در{' '}
+                  با کلیک روی{' '}
+                  <b className="text-emerald-300">
+                    «همگام‌سازی هر ۵ تب از Google Sheets + نتایج زنده NBA CDN»
+                  </b>{' '}
+                  هر ۵ حالت ایزوله (<span className="font-mono">PLAYER_J1 ★, SCENARIO_C, SCENARIO_B, FULL_NAME, TRICODE</span>) به صورت ۱۰۰٪ Read-Only در{' '}
                   <span dir="ltr" className="font-mono text-amber-300">
                     /app/data
                   </span>{' '}
-                  بارگذاری می‌شوند؛ یا می‌توانید فایل اکسل ۹۴/۱۱۳ ستونی (.xlsx / .csv) را مستقیماً آپلود کنید.
+                  بارگذاری و با نتایج زنده <span className="font-mono">cdn.nba.com</span> آشتی داده می‌شوند.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -831,13 +1049,13 @@ export const App: React.FC = () => {
                     else setSettingsOpen(true);
                   }}
                   disabled={isSyncing}
-                  className="h-10 px-4 rounded-lg bg-gradient-to-r from-sky-400 to-emerald-300 hover:from-sky-300 hover:to-emerald-200 text-slate-950 text-xs font-extrabold flex items-center gap-2 shadow transition disabled:opacity-50"
+                  className="h-10 px-4 rounded-lg bg-gradient-to-r from-emerald-400 to-teal-300 hover:from-emerald-300 hover:to-teal-200 text-slate-950 text-xs font-extrabold flex items-center gap-2 shadow transition disabled:opacity-50"
                 >
                   <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
                   <span>
                     {isSyncing
-                      ? 'در حال دریافت دیتاست ۵ فصله از شیت‌ها...'
-                      : 'به‌روزرسانی از شیت‌ها (۵ فصل ۱۱۳ ستونی)'}
+                      ? 'در حال همگام‌سازی ۵ تب + NBA CDN...'
+                      : 'همگام‌سازی هر ۵ تب از Google Sheets + نتایج زنده NBA CDN'}
                   </span>
                 </button>
 
@@ -859,11 +1077,32 @@ export const App: React.FC = () => {
                   className="h-10 px-4 rounded-lg border border-slate-600 bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold flex items-center gap-2 transition disabled:opacity-50"
                 >
                   <FolderUp className="h-4 w-4 text-amber-300" />
-                  <span>{isUploading ? 'در حال پردازش...' : 'آپلود اکسل ۹۴/۱۱۳ ستونی (.xlsx)'}</span>
+                  <span>{isUploading ? 'در حال پردازش...' : `آپلود اکسل ایزوله (${timeframe})`}</span>
                 </button>
               </div>
             </section>
           )}
+
+          {/* 0. Top Dashboard: 3-Engine Switch + 5-Window 100% Coverage 3-Tier Walk-Forward Table + PENDING Decision Desk */}
+          <WalkForward3TierDashboard
+            datasetMode={timeframe}
+            decisionEngineMode={decisionEngineMode}
+            onChangeDecisionEngineMode={handleChangeDecisionEngineMode}
+            dashboard={wfDashboard}
+            isLoading={isLoadingWf}
+            onRefresh={() => refreshWalkForwardDashboard()}
+            selectedPendingDate={selectedPendingDate}
+            onChangePendingDate={(dt) => {
+              setSelectedPendingDate(dt);
+              refreshWalkForwardDashboard(timeframe, activeProfileId, decisionEngineMode, dt);
+            }}
+            onDiscoverAndLockMode={handleDiscoverAndLock}
+            isDiscovering={isDiscoveringChains}
+            onSelectGameForInspect={(dt, gid) => {
+              handleSelectTargetGame(dt, gid);
+              setActiveTab('auto');
+            }}
+          />
 
           {/* 1. Win/Loss Scorecard + Ordered Priority Column Chain Panel */}
           <PriorityFormulaPanel
@@ -1017,10 +1256,7 @@ export const App: React.FC = () => {
           onSwitchProfile={async (id) => {
             const res = await api.activateProfile(id);
             const chosen = res.profiles.find((p) => p.id === res.active_profile_id);
-            const nextMode: GematriaMode =
-              chosen?.gematria_mode === 'TRICODE' || res.active_profile_id === 'nba_tricode'
-                ? 'TRICODE'
-                : 'FULL_NAME';
+            const nextMode = inferModeFromProfile(chosen, res.active_profile_id);
             setWorkingDraft(null);
             setProfiles(res.profiles);
             setActiveProfileId(res.active_profile_id);
@@ -1030,7 +1266,11 @@ export const App: React.FC = () => {
             setManualFilters([]);
             if (res.active_audit) {
               setAudit(res.active_audit);
-              const dt = res.active_audit.last_settled_date || res.active_audit.max_date;
+              setAuditsByMode((prev) => ({ ...prev, [nextMode]: res.active_audit }));
+              const dt =
+                res.active_audit.first_pending_date ||
+                res.active_audit.last_settled_date ||
+                res.active_audit.max_date;
               setTargetDate(dt);
               setTargetGameId(resolveFirstGameForDate(res.active_audit, dt));
             } else {
@@ -1039,9 +1279,10 @@ export const App: React.FC = () => {
               setWeeklyData(null);
               setManualData(null);
             }
+            await refreshWalkForwardDashboard(nextMode, res.active_profile_id, decisionEngineMode);
           }}
           onCreateProfile={async (p) => {
-            const res = await api.createProfile({ ...p, gematria_mode: timeframe });
+            const res = await api.createProfile({ ...p, gematria_mode: p.gematria_mode || timeframe });
             setProfiles(res.profiles);
             setActiveProfileId(res.active_profile_id);
             await loadInitial();

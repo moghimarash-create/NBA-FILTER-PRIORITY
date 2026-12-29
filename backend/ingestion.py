@@ -21,6 +21,8 @@ from .asset_config import (
     MAX_VALID_PRICE_USD,
     MIN_VALID_PRICE_USD,
     PRICE_DECIMALS,
+    normalize_dataset_mode,
+    profile_id_to_mode,
     validate_nba_score,
 )
 from .nba_arenas_config import NBA_TEAMS_BY_TRICODE, resolve_game_venue, resolve_nba_team
@@ -30,6 +32,30 @@ from .schema import COLUMNS_94, clean_numeric_value, normalize_date_str
 READONLY_SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
 _COMPOSITE_GAME_ID_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[_-]([A-Z]{3})[_@-]([A-Z]{3})$", re.IGNORECASE)
 _MATCHUP_RE = re.compile(r"\b([A-Z]{3})\s*(?:@|VS\.?|V)\s*([A-Z]{3})\b", re.IGNORECASE)
+
+
+def normalize_nba_game_id_str(raw_val: Any) -> str:
+    """Strictly preserve 10-digit NBA GAME_ID leading zeros (e.g. '22600462' or '22600462.0' -> '0022600462')."""
+    s = str(raw_val or "").strip().lstrip("'")
+    if not s:
+        return ""
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    if s.isdigit() and 6 <= len(s) <= 10:
+        return s.zfill(10)
+    return s
+
+
+def normalize_geo_fig_str(raw_val: Any) -> str:
+    """Strictly preserve 4-digit binary GEO-FIG leading zeros (e.g. '110' or '110.0' -> '0110')."""
+    s = str(raw_val or "").strip().lstrip("'")
+    if not s:
+        return ""
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    if len(s) <= 4 and all(ch in ("0", "1") for ch in s):
+        return s.zfill(4)
+    return s
 
 
 def parse_spreadsheet_id_and_gid(url_or_id: str, explicit_gid: Optional[str] = None) -> Tuple[str, Optional[str]]:
@@ -155,6 +181,93 @@ def fetch_google_sheet_readonly(
     raise RuntimeError(f"{hint} ({detail})")
 
 
+def fetch_google_sheet_with_fallback(
+    spreadsheet_url_or_id: str,
+    primary_tab: str,
+    primary_gid: Optional[str] = None,
+    fallback_tab: Optional[str] = None,
+    fallback_gid: Optional[str] = None,
+    timeout_sec: float = 90.0,
+) -> Tuple[List[List[str]], str, str]:
+    """
+    Strictly Read-Only fetch trying `primary_tab` (`NBA_113COL_UPLOADER_*`) first,
+    automatically falling back to `fallback_tab` (`NBA_94COL_*`) if the primary tab is unavailable.
+    Returns `(rows_2d, auth_source, resolved_tab_name)`.
+    """
+    p_tab = (primary_tab or "").strip()
+    f_tab = (fallback_tab or "").strip()
+    primary_err: Optional[Exception] = None
+    if p_tab:
+        try:
+            rows, auth_src = fetch_google_sheet_readonly(
+                spreadsheet_url_or_id,
+                p_tab,
+                gid=primary_gid,
+                timeout_sec=timeout_sec,
+            )
+            return rows, auth_src, p_tab
+        except Exception as exc:
+            primary_err = exc
+            if not f_tab or f_tab == p_tab:
+                raise
+    if f_tab:
+        try:
+            rows, auth_src = fetch_google_sheet_readonly(
+                spreadsheet_url_or_id,
+                f_tab,
+                gid=fallback_gid,
+                timeout_sec=timeout_sec,
+            )
+            return rows, f"{auth_src}_fallback", f_tab
+        except Exception as fb_exc:
+            if primary_err is not None:
+                raise RuntimeError(f"Primary tab '{p_tab}' failed ({primary_err}); Fallback tab '{f_tab}' failed ({fb_exc})") from fb_exc
+            raise
+    if primary_err is not None:
+        raise primary_err
+    raise ValueError("نام تب شیت (Sheet Tab Name) الزامی است.")
+
+
+def extract_parquet_game_meta(parquet_path: Path) -> List[Dict[str, Any]]:
+    """Read row-aligned game metadata (`game_id`, `norm_date`, team tricodes, arena, tip-off times) from an existing 113-col Parquet."""
+    if not parquet_path.exists():
+        return []
+    meta_fields = (
+        "game_id",
+        "norm_date",
+        "away_tricode",
+        "home_tricode",
+        "away_full_name",
+        "home_full_name",
+        "matchup",
+        "arena_name",
+        "arena_city",
+        "arena_state",
+        "arena_tz",
+        "arena_lat",
+        "arena_lon",
+        "is_neutral",
+        "start_time_utc",
+        "start_time_local",
+        "start_time_et",
+        "asc_deg",
+        "mc_deg",
+    )
+    schema_names = set(pq.read_schema(parquet_path).names)
+    present = [f for f in meta_fields if f in schema_names]
+    if not present:
+        return []
+    tbl = pq.read_table(parquet_path, columns=present)
+    cols_py = {f: tbl[f].to_pylist() for f in present}
+    out: List[Dict[str, Any]] = []
+    for i in range(tbl.num_rows):
+        rec = {f: cols_py[f][i] for f in present}
+        if "game_id" in rec:
+            rec["game_id"] = normalize_nba_game_id_str(rec["game_id"])
+        out.append(rec)
+    return out
+
+
 def parse_csv_text(text: str) -> List[List[str]]:
     """Parse CSV text preserving all cell strings verbatim (including 4-digit leading-zero GEO-FIG)."""
     cleaned = text.lstrip("\ufeff")
@@ -163,7 +276,7 @@ def parse_csv_text(text: str) -> List[List[str]]:
 
 
 def _format_openpyxl_cell(val: object, col_idx_0based: int, number_format: Optional[str] = None) -> str:
-    """Convert an openpyxl cell value to a faithful formatted string preserving 0100, +-+, etc."""
+    """Convert an openpyxl cell value to a faithful formatted string preserving 0100, 0022600462, +-+, etc."""
     if val is None:
         return ""
     if isinstance(val, str):
@@ -177,6 +290,8 @@ def _format_openpyxl_cell(val: object, col_idx_0based: int, number_format: Optio
     if isinstance(val, int):
         if col_idx_0based == 18:
             return f"{val:04d}"
+        if number_format and "0000000000" in number_format:
+            return f"{val:010d}"
         if number_format and "0000" in number_format:
             return f"{val:04d}"
         return str(val)
@@ -230,10 +345,11 @@ def _infer_uploaded_game_meta(
     seq_on_day: int,
     gematria_mode: str,
     seen_game_ids: set[str],
+    fallback_meta_row: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Build deterministic per-game metadata for uploaded 94/113-col XLSX/CSV/Google-Sheet rows so multiple games
-    on the same date NEVER overwrite each other (`game_id` is strictly unique per row).
+    on the same date NEVER overwrite each other (`game_id` is strictly unique per row and 10-digit leading zeros are preserved).
     """
     def _extra(col_alias: str) -> str:
         idx = extra_header_map.get(col_alias.upper())
@@ -241,11 +357,22 @@ def _infer_uploaded_game_meta(
             return str(raw_full_row[idx] or "").strip()
         return ""
 
-    raw_gid = (_extra("GAME_ID") or _extra("GAMEID")).lstrip("'")
-    if raw_gid.isdigit() and len(raw_gid) in (8, 9):
-        raw_gid = raw_gid.zfill(10)
+    raw_gid = normalize_nba_game_id_str(_extra("GAME_ID") or _extra("GAMEID"))
     away_tri = (_extra("AWAY_TRICODE") or _extra("AWAY") or "").upper()
     home_tri = (_extra("HOME_TRICODE") or _extra("HOME") or "").upper()
+
+    # If a 94-col fallback sheet lacks cols 95..113, enrich from row-aligned 113-col reference metadata when norm_date matches
+    if (
+        fallback_meta_row is not None
+        and (not raw_gid or away_tri not in NBA_TEAMS_BY_TRICODE or home_tri not in NBA_TEAMS_BY_TRICODE)
+        and str(fallback_meta_row.get("norm_date") or "").strip() == norm_date
+    ):
+        if not raw_gid:
+            raw_gid = normalize_nba_game_id_str(fallback_meta_row.get("game_id"))
+        if away_tri not in NBA_TEAMS_BY_TRICODE:
+            away_tri = str(fallback_meta_row.get("away_tricode") or "").strip().upper()
+        if home_tri not in NBA_TEAMS_BY_TRICODE:
+            home_tri = str(fallback_meta_row.get("home_tricode") or "").strip().upper()
 
     # Only fall back to regex scanning when explicit 113-col metadata (GAME_ID + AWAY_TRICODE + HOME_TRICODE) is incomplete
     if not (raw_gid and away_tri in NBA_TEAMS_BY_TRICODE and home_tri in NBA_TEAMS_BY_TRICODE):
@@ -275,6 +402,7 @@ def _infer_uploaded_game_meta(
                 if not home_tri:
                     home_tri = m_mu.group(2).upper()
 
+    raw_gid = normalize_nba_game_id_str(raw_gid)
     if not raw_gid:
         if away_tri in NBA_TEAMS_BY_TRICODE and home_tri in NBA_TEAMS_BY_TRICODE and norm_date:
             raw_gid = f"{norm_date}_{away_tri}_{home_tri}"
@@ -290,14 +418,19 @@ def _infer_uploaded_game_meta(
         dup_idx += 1
     seen_game_ids.add(raw_gid)
 
-    is_neutral_flag = _extra("IS_NEUTRAL").strip().upper() in ("TRUE", "1", "YES")
+    fb = fallback_meta_row if (fallback_meta_row is not None and str(fallback_meta_row.get("norm_date") or "").strip() == norm_date) else {}
+    is_neutral_flag = (
+        _extra("IS_NEUTRAL").strip().upper() in ("TRUE", "1", "YES")
+        if _extra("IS_NEUTRAL")
+        else bool(fb.get("is_neutral", False))
+    )
 
     if home_tri in NBA_TEAMS_BY_TRICODE and away_tri in NBA_TEAMS_BY_TRICODE:
         h_spec = resolve_nba_team(home_tri)
         a_spec = resolve_nba_team(away_tri)
         venue = resolve_game_venue(h_spec.tricode)
-        h_lbl = h_spec.full_name if gematria_mode == "FULL_NAME" else h_spec.tricode
-        a_lbl = a_spec.full_name if gematria_mode == "FULL_NAME" else a_spec.tricode
+        h_lbl = h_spec.tricode if gematria_mode == "TRICODE" else h_spec.full_name
+        a_lbl = a_spec.tricode if gematria_mode == "TRICODE" else a_spec.full_name
         g_deg = compute_game_degrees(h_lbl, a_lbl, mode=gematria_mode)
         return {
             "game_id": raw_gid,
@@ -305,17 +438,17 @@ def _infer_uploaded_game_meta(
             "home_tricode": h_spec.tricode,
             "away_full_name": a_spec.full_name,
             "home_full_name": h_spec.full_name,
-            "matchup": _extra("MATCHUP") or f"{a_spec.tricode} @ {h_spec.tricode}",
-            "arena_name": _extra("ARENA_NAME") or venue.arena_name,
-            "arena_city": _extra("ARENA_CITY") or venue.arena_city,
-            "arena_state": _extra("ARENA_STATE") or venue.arena_state,
-            "arena_tz": _extra("ARENA_TZ") or venue.tz,
-            "arena_lat": float(_extra("ARENA_LAT") or venue.lat),
-            "arena_lon": float(_extra("ARENA_LON") or venue.lon),
+            "matchup": _extra("MATCHUP") or str(fb.get("matchup") or f"{a_spec.tricode} @ {h_spec.tricode}"),
+            "arena_name": _extra("ARENA_NAME") or str(fb.get("arena_name") or venue.arena_name),
+            "arena_city": _extra("ARENA_CITY") or str(fb.get("arena_city") or venue.arena_city),
+            "arena_state": _extra("ARENA_STATE") or str(fb.get("arena_state") or venue.arena_state),
+            "arena_tz": _extra("ARENA_TZ") or str(fb.get("arena_tz") or venue.tz),
+            "arena_lat": float(_extra("ARENA_LAT") or fb.get("arena_lat") or venue.lat),
+            "arena_lon": float(_extra("ARENA_LON") or fb.get("arena_lon") or venue.lon),
             "is_neutral": is_neutral_flag,
-            "start_time_utc": _extra("START_TIME_UTC") or (f"{norm_date}T23:00:00Z" if norm_date else ""),
-            "start_time_local": _extra("START_TIME_LOCAL") or "",
-            "start_time_et": _extra("START_TIME_ET") or "",
+            "start_time_utc": _extra("START_TIME_UTC") or str(fb.get("start_time_utc") or (f"{norm_date}T23:00:00Z" if norm_date else "")),
+            "start_time_local": _extra("START_TIME_LOCAL") or str(fb.get("start_time_local") or ""),
+            "start_time_et": _extra("START_TIME_ET") or str(fb.get("start_time_et") or ""),
             "gematria_mode": gematria_mode,
             "home_gem": g_deg.home_gem,
             "away_gem": g_deg.away_gem,
@@ -323,8 +456,8 @@ def _infer_uploaded_game_meta(
             "deg1": int(float(_extra("DEG1"))) if _extra("DEG1") else g_deg.deg1,
             "deg2": int(float(_extra("DEG2"))) if _extra("DEG2") else g_deg.deg2,
             "deg3": int(float(_extra("DEG3"))) if _extra("DEG3") else g_deg.deg3,
-            "asc_deg": float(_extra("ASC_DEG")) if _extra("ASC_DEG") else 0.0,
-            "mc_deg": float(_extra("MC_DEG")) if _extra("MC_DEG") else 0.0,
+            "asc_deg": float(_extra("ASC_DEG")) if _extra("ASC_DEG") else float(fb.get("asc_deg") or 0.0),
+            "mc_deg": float(_extra("MC_DEG")) if _extra("MC_DEG") else float(fb.get("mc_deg") or 0.0),
             "game_status": 3 if padded_94[92].strip().upper() in ("UP", "DOWN") else 1,
             "game_status_text": "Final" if padded_94[92].strip().upper() in ("UP", "DOWN") else "Scheduled",
         }
@@ -366,11 +499,13 @@ def rows_to_parquet(
     source_label: str = "sync",
     *,
     game_meta_list: Optional[Sequence[Mapping[str, Any]]] = None,
+    dataset_mode: Optional[str] = None,
+    fallback_reference_meta: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Validate 94-column table (`row 0` = headers, `rows 1..N` = single-game data rows) and write atomic
-    Parquet file preserving unique `game_id`, all 94 formatted string columns `s01..s94`, clean numeric
-    columns `nXX`, `norm_date` (`Game_Date_ET`), and rich NBA matchup/stadium/gematria metadata.
+    Parquet file preserving unique 10-digit `game_id`, 4-digit `GEO-FIG`, all 94 formatted string columns `s01..s94`,
+    clean numeric columns `nXX`, `norm_date` (`Game_Date_ET`), and rich NBA matchup/stadium/gematria metadata.
     """
     if not raw_rows or len(raw_rows) < 2:
         raise ValueError("داده ورودی باید حداقل شامل ۱ ردیف هدر و ۱ ردیف داده باشد.")
@@ -392,11 +527,16 @@ def rows_to_parquet(
     if not header_row[13]:
         header_row[13] = "BLANK_N"
 
-    inferred_mode = "TRICODE" if "tricode" in dest_parquet_path.stem.lower() else "FULL_NAME"
+    inferred_mode = (
+        normalize_dataset_mode(dataset_mode)
+        if dataset_mode
+        else profile_id_to_mode(dest_parquet_path.stem)
+    )
 
     data_rows: List[List[str]] = []
     raw_kept_rows: List[List[str]] = []
     kept_explicit_meta: List[Optional[Mapping[str, Any]]] = []
+    kept_fallback_meta: List[Optional[Mapping[str, Any]]] = []
 
     for r_idx, r in enumerate(raw_rows[1:]):
         padded = [str(c).strip() if c is not None else "" for c in r[:94]]
@@ -408,13 +548,18 @@ def rows_to_parquet(
         day_tag_up = padded[0].strip().upper()
         if day_tag_up in ("WEEKLY", "MONTHLY"):
             continue
-        geo_raw = padded[18].strip().lstrip("'")
-        if geo_raw and len(geo_raw) <= 4 and all(ch in ("0", "1") for ch in geo_raw):
-            padded[18] = geo_raw.zfill(4)
+        geo_norm = normalize_geo_fig_str(padded[18])
+        if geo_norm:
+            padded[18] = geo_norm
         data_rows.append(padded)
         raw_kept_rows.append([str(c).strip() if c is not None else "" for c in r])
         kept_explicit_meta.append(
             game_meta_list[r_idx] if (game_meta_list is not None and r_idx < len(game_meta_list)) else None
+        )
+        kept_fallback_meta.append(
+            fallback_reference_meta[len(data_rows) - 1]
+            if (fallback_reference_meta is not None and (len(data_rows) - 1) < len(fallback_reference_meta))
+            else None
         )
 
     num_rows = len(data_rows)
@@ -472,7 +617,9 @@ def rows_to_parquet(
     per_day_seq: Dict[str, int] = {}
     seen_game_ids: set[str] = set()
 
-    for idx_row, (r, full_r, exp_meta) in enumerate(zip(data_rows, raw_kept_rows, kept_explicit_meta)):
+    for idx_row, (r, full_r, exp_meta, fb_meta) in enumerate(
+        zip(data_rows, raw_kept_rows, kept_explicit_meta, kept_fallback_meta)
+    ):
         nd = normalize_date_str(r[20], r[1])
         per_day_seq[nd] = per_day_seq.get(nd, 0) + 1
         seq_on_day = per_day_seq[nd]
@@ -496,7 +643,7 @@ def rows_to_parquet(
 
         if exp_meta is not None:
             meta = dict(exp_meta)
-            gid = str(meta.get("game_id") or f"{nd}_G{seq_on_day:02d}").strip()
+            gid = normalize_nba_game_id_str(meta.get("game_id")) or f"{nd}_G{seq_on_day:02d}"
             if gid in seen_game_ids:
                 gid = f"{gid}_{idx_row + 1}"
             seen_game_ids.add(gid)
@@ -510,6 +657,7 @@ def rows_to_parquet(
                 seq_on_day=seq_on_day,
                 gematria_mode=inferred_mode,
                 seen_game_ids=seen_game_ids,
+                fallback_meta_row=fb_meta,
             )
 
         norm_dates.append(nd)

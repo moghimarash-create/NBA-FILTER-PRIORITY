@@ -24,18 +24,33 @@ from .asset_config import (
     ASSET_NAME_EN,
     ASSET_NAME_FA,
     AUTH_COOKIE_NAME,
+    CORE_PROFILE_IDS,
+    DATASET_MODE_SPECS,
+    DATASET_MODES,
+    DECISION_ENGINE_MODES,
+    DECISION_ENGINE_SPECS,
+    DEFAULT_DATASET_MODE,
+    DEFAULT_DECISION_ENGINE_MODE,
     EXPORT_XLSX_FILENAME,
     FULLNAME_PROFILE_ID,
     GEMATRIA_MODES,
     KALSHI_ENABLED,
+    PLAYER_J1_PROFILE_ID,
+    SCENARIO_B_PROFILE_ID,
+    SCENARIO_C_PROFILE_ID,
     SERVICE_CODE,
     SERVICE_TITLE,
+    TRAIN_CUTOFF_DATE,
     TRICODE_PROFILE_ID,
     mode_to_profile_id,
+    normalize_dataset_mode,
+    normalize_decision_engine_mode,
     normalize_gematria_mode,
+    profile_id_to_mode,
 )
 from .engine import DuckDBEngine
 from .ingestion import (
+    extract_parquet_game_meta,
     fetch_google_sheet_readonly,
     parse_csv_text,
     parse_xlsx_bytes,
@@ -48,8 +63,16 @@ from .nba_analytics import (
 )
 from .nba_arenas_config import list_all_30_teams_audit
 from .nba_results_updater import NBAResultsUpdater
+from .pregame_form_engine import PregameDecisionCoordinator
 from .safe_json import SafeJSONResponse
-from .schema import COLUMNS_94, CORE_3X3_COLUMNS, DRAWER_TITLES, GROUP_TITLES, KEY_GRID_COLUMNS
+from .schema import (
+    COLUMNS_94,
+    CORE_3X3_COLUMNS,
+    DERIVED_COLUMNS,
+    DRAWER_TITLES,
+    GROUP_TITLES,
+    KEY_GRID_COLUMNS,
+)
 from .smart_narrowing import SmartNarrowingEngine
 from .storage import StorageManager
 
@@ -503,6 +526,9 @@ class PriceSyncRequest(BaseModel):
 
 class SheetsConfigRequest(BaseModel):
     spreadsheet_url: str = ""
+    player_j1_tab: Optional[str] = None
+    scenario_c_tab: Optional[str] = None
+    scenario_b_tab: Optional[str] = None
     fullname_tab: Optional[str] = None
     tricode_tab: Optional[str] = None
     sync_now: bool = False
@@ -510,8 +536,23 @@ class SheetsConfigRequest(BaseModel):
 
 class SheetsSyncRequest(BaseModel):
     spreadsheet_url: Optional[str] = None
+    player_j1_tab: Optional[str] = None
+    scenario_c_tab: Optional[str] = None
+    scenario_b_tab: Optional[str] = None
     fullname_tab: Optional[str] = None
     tricode_tab: Optional[str] = None
+    modes: Optional[List[str]] = None
+    reconcile_nba_cdn: bool = True
+
+
+class DecisionEngineConfigRequest(BaseModel):
+    decision_engine_mode: str
+
+
+class DiscoverLockRequest(BaseModel):
+    mode: str = "ALL"
+    min_samples: int = 5
+    max_steps: int = 6
 
 
 class SignalGatesConfigRequest(BaseModel):
@@ -527,6 +568,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     storage = StorageManager(data_dir=data_dir)
     engine = DuckDBEngine()
     smart_engine = SmartNarrowingEngine()
+    decision_coordinator = PregameDecisionCoordinator()
     results_updater = NBAResultsUpdater(
         storage=storage,
         engine=engine,
@@ -544,13 +586,17 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app = FastAPI(
         title=SERVICE_TITLE,
         version=__version__,
-        description="100% Database-Driven 94-Column NBA Basketball (FULL_NAME vs TRICODE) Single-Game Funnel & Consensus Engine (Phase 1 · Zero Kalshi)",
+        description=(
+            "100% Database-Driven 5-Mode NBA Basketball (PLAYER_J1 ★ · SCENARIO_C · SCENARIO_B · FULL_NAME · TRICODE) "
+            "Symmetric Priority Funnel, IDX_5_FORM Hybrid Decision Engine & 100% Coverage 3-Tier Desk"
+        ),
         default_response_class=SafeJSONResponse,
         lifespan=lifespan,
     )
     app.state.storage = storage
     app.state.engine = engine
     app.state.smart_engine = smart_engine
+    app.state.decision_coordinator = decision_coordinator
     app.state.results_updater = results_updater
 
     app.add_middleware(
@@ -607,6 +653,17 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             content={"ok": False, "detail": f"خطای داخلی سرور: {str(exc)}"},
         )
 
+    def _invalidate_profile_caches(pid: Optional[str] = None) -> None:
+        if pid:
+            engine.invalidate(pid)
+            smart_engine.invalidate(pid)
+            decision_coordinator.invalidate(pid)
+        else:
+            for cpid in CORE_PROFILE_IDS:
+                engine.invalidate(cpid)
+                smart_engine.invalidate(cpid)
+            decision_coordinator.invalidate(None)
+
     def _eff_mode(timeframe: Optional[str] = None, gematria_mode: Optional[str] = None) -> str:
         return normalize_gematria_mode(gematria_mode or timeframe)
 
@@ -615,7 +672,12 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         timeframe: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Path]:
         req_pid = (profile_id or "").strip()
-        if timeframe and (not req_pid or req_pid in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID, "FULL_NAME", "TRICODE")):
+        req_up = req_pid.upper().replace("-", "_")
+        if timeframe and (
+            not req_pid
+            or req_pid in CORE_PROFILE_IDS
+            or req_up in DATASET_MODES
+        ):
             target_pid = mode_to_profile_id(timeframe)
         else:
             target_pid = req_pid or None
@@ -629,20 +691,78 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 status_code=404,
                 detail=(
                     f"جدول ۹۴/۱۱۳ ستونی Parquet برای حالت '{prof['name']}' هنوز ساخته نشده است. "
-                    "لطفاً روی «به‌روزرسانی از شیت‌ها» یا «آپلود اکسل (.xlsx)» کلیک کنید."
+                    "لطفاً روی «همگام‌سازی هر ۵ تب از Google Sheets + نتایج زنده NBA CDN» یا «آپلود اکسل (.xlsx)» کلیک کنید."
                 ),
             )
         return prof, pq_path
 
-    def _sync_both_5season_tabs_from_sheets(
+    def _fetch_tab_readonly_with_fallback(
+        sheet_url: str,
+        primary_tab: str,
+        primary_gid: Optional[str],
+        fallback_tab: Optional[str],
+        fallback_gid: Optional[str],
+    ) -> Tuple[List[List[str]], str, str]:
+        p_tab = (primary_tab or "").strip()
+        f_tab = (fallback_tab or "").strip()
+        first_err: Optional[Exception] = None
+        if p_tab:
+            try:
+                rows, auth_src = fetch_google_sheet_readonly(
+                    spreadsheet_url_or_id=sheet_url,
+                    sheet_tab=p_tab,
+                    gid=primary_gid,
+                )
+                return rows, auth_src, p_tab
+            except Exception as exc:
+                first_err = exc
+                if not f_tab or f_tab == p_tab:
+                    raise
+        if f_tab:
+            try:
+                rows, auth_src = fetch_google_sheet_readonly(
+                    spreadsheet_url_or_id=sheet_url,
+                    sheet_tab=f_tab,
+                    gid=fallback_gid,
+                )
+                return rows, f"{auth_src}_fallback", f_tab
+            except Exception as fb_exc:
+                if first_err is not None:
+                    raise RuntimeError(
+                        f"Primary tab '{p_tab}' failed ({first_err}); Fallback tab '{f_tab}' failed ({fb_exc})"
+                    ) from fb_exc
+                raise
+        if first_err is not None:
+            raise first_err
+        raise ValueError("نام تب Google Sheet مشخص نشده است.")
+
+    def _find_existing_reference_meta() -> List[Dict[str, Any]]:
+        for cpid in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID, PLAYER_J1_PROFILE_ID, SCENARIO_C_PROFILE_ID, SCENARIO_B_PROFILE_ID):
+            p = storage.parquet_path(cpid)
+            if p.exists():
+                meta = extract_parquet_game_meta(p)
+                if meta and any(m.get("away_tricode") and m.get("home_tricode") for m in meta[:10]):
+                    return meta
+        return []
+
+    def _sync_5modes_from_sheets(
         override_url: Optional[str] = None,
+        override_pj1_tab: Optional[str] = None,
+        override_sc_tab: Optional[str] = None,
+        override_sb_tab: Optional[str] = None,
         override_fn_tab: Optional[str] = None,
         override_tr_tab: Optional[str] = None,
+        target_modes: Optional[List[str]] = None,
+        strict_all_requested: bool = False,
+        reconcile_nba_cdn: bool = True,
     ) -> Dict[str, Any]:
         cfg = storage.load_sheets_config()
         if override_url is not None and override_url.strip():
             cfg = storage.save_sheets_config(
                 spreadsheet_url=override_url.strip(),
+                player_j1_tab=override_pj1_tab,
+                scenario_c_tab=override_sc_tab,
+                scenario_b_tab=override_sb_tab,
                 fullname_tab=override_fn_tab,
                 tricode_tab=override_tr_tab,
             )
@@ -651,48 +771,127 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise ValueError(
                 "آدرس Google Sheet در /app/data/sheets_config.json تنظیم نشده است؛ لطفاً ابتدا لینک شیت ۵ فصله را در پنجره «تنظیمات شیت‌ها» ذخیره کنید."
             )
-        fn_tab = str(override_fn_tab or cfg.get("fullname_tab") or "NBA_113COL_UPLOADER_FULLNAME").strip()
-        tr_tab = str(override_tr_tab or cfg.get("tricode_tab") or "NBA_113COL_UPLOADER_TRICODE").strip()
 
-        fn_rows, fn_auth = fetch_google_sheet_readonly(
-            spreadsheet_url_or_id=sheet_url,
-            sheet_tab=fn_tab,
+        modes_to_run = (
+            [normalize_dataset_mode(m) for m in target_modes if str(m).strip()]
+            if target_modes
+            else list(DATASET_MODES)
         )
-        tr_rows, tr_auth = fetch_google_sheet_readonly(
-            spreadsheet_url_or_id=sheet_url,
-            sheet_tab=tr_tab,
-        )
+        explicit_tab_overrides = {
+            "PLAYER_J1": override_pj1_tab,
+            "SCENARIO_C": override_sc_tab,
+            "SCENARIO_B": override_sb_tab,
+            "FULL_NAME": override_fn_tab,
+            "TRICODE": override_tr_tab,
+        }
 
-        fn_pq = storage.parquet_path(FULLNAME_PROFILE_ID)
-        tr_pq = storage.parquet_path(TRICODE_PROFILE_ID)
-        fn_summary = rows_to_parquet(fn_rows, fn_pq, source_label=f"gsheet:{fn_auth}:{fn_tab}")
-        tr_summary = rows_to_parquet(tr_rows, tr_pq, source_label=f"gsheet:{tr_auth}:{tr_tab}")
+        ref_meta = _find_existing_reference_meta()
+        per_mode_summaries: Dict[str, Dict[str, Any]] = {}
+        per_mode_audits: Dict[str, Dict[str, Any]] = {}
+        per_mode_errors: Dict[str, str] = {}
+        last_auth_mode = "service_account_readonly"
 
-        storage.update_profile_sync_meta(FULLNAME_PROFILE_ID, f"gsheet:{fn_auth}")
-        storage.update_profile_sync_meta(TRICODE_PROFILE_ID, f"gsheet:{tr_auth}")
-        updated_cfg = storage.update_sheets_sync_meta(f"gsheet:{fn_auth}")
+        for m in modes_to_run:
+            spec = DATASET_MODE_SPECS[m]
+            pid = str(spec["profile_id"])
+            tab_info = (cfg.get("tabs") or {}).get(m) or {}
+            p_tab = str(explicit_tab_overrides.get(m) or tab_info.get("primary_tab") or spec["primary_tab"]).strip()
+            p_gid = str(tab_info.get("primary_gid") or spec["primary_gid"]).strip()
+            fb_tab = str(tab_info.get("fallback_tab") or spec["fallback_tab"]).strip()
+            fb_gid = str(tab_info.get("fallback_gid") or spec["fallback_gid"]).strip()
 
-        engine.invalidate(FULLNAME_PROFILE_ID)
-        engine.invalidate(TRICODE_PROFILE_ID)
-        smart_engine.invalidate(FULLNAME_PROFILE_ID)
-        smart_engine.invalidate(TRICODE_PROFILE_ID)
+            try:
+                rows_m, auth_m, used_tab = _fetch_tab_readonly_with_fallback(
+                    sheet_url=sheet_url,
+                    primary_tab=p_tab,
+                    primary_gid=p_gid,
+                    fallback_tab=fb_tab,
+                    fallback_gid=fb_gid,
+                )
+                last_auth_mode = auth_m
+                pq_m = storage.parquet_path(pid)
+                sum_m = rows_to_parquet(
+                    rows_m,
+                    pq_m,
+                    source_label=f"gsheet:{auth_m}:{used_tab}",
+                    dataset_mode=m,
+                    fallback_reference_meta=ref_meta if ref_meta else None,
+                )
+                sum_m["used_tab"] = used_tab
+                sum_m["auth_mode"] = auth_m
+                if not ref_meta and len(rows_m[0]) >= 100:
+                    ref_meta = extract_parquet_game_meta(pq_m)
 
-        fn_audit = engine.get_dataset_audit(FULLNAME_PROFILE_ID, fn_pq)
-        tr_audit = engine.get_dataset_audit(TRICODE_PROFILE_ID, tr_pq)
-        msg = (
-            f"همگام‌سازی ۵ فصله از Google Sheets با موفقیت انجام شد: "
-            f"TRICODE ({tr_summary['total_rows']} مسابقه = {tr_summary['settled_rows']} پایان‌یافته + {tr_summary['pending_rows']} PENDING) | "
-            f"FULL_NAME ({fn_summary['total_rows']} مسابقه = {fn_summary['settled_rows']} پایان‌یافته + {fn_summary['pending_rows']} PENDING)."
-        )
+                storage.update_profile_sync_meta(pid, f"gsheet:{auth_m}:{used_tab}")
+                storage.update_sheets_sync_meta(
+                    f"gsheet:{auth_m}:{used_tab}",
+                    mode=m,
+                    mode_summary={
+                        "used_tab": used_tab,
+                        "total_rows": sum_m["total_rows"],
+                        "settled_rows": sum_m["settled_rows"],
+                        "pending_rows": sum_m["pending_rows"],
+                    },
+                )
+                _invalidate_profile_caches(pid)
+                per_mode_summaries[m] = sum_m
+                per_mode_audits[m] = engine.get_dataset_audit(pid, pq_m)
+            except Exception as exc:
+                per_mode_errors[m] = str(exc)
+                if strict_all_requested:
+                    raise
+
+        if not per_mode_summaries:
+            err_detail = " | ".join(f"{k}: {v}" for k, v in per_mode_errors.items())
+            raise RuntimeError(f"همگام‌سازی تب‌های Google Sheets ناموفق بود: {err_detail}")
+
+        nba_cdn_sync: Optional[Dict[str, Any]] = None
+        if reconcile_nba_cdn:
+            try:
+                nba_cdn_sync = results_updater.sync_prices(trigger="SHEETS_SYNC_ALL")
+                if nba_cdn_sync and nba_cdn_sync.get("updated"):
+                    _invalidate_profile_caches(None)
+                    for m in list(per_mode_summaries.keys()):
+                        pid = mode_to_profile_id(m)
+                        pq_m = storage.parquet_path(pid)
+                        if pq_m.exists():
+                            per_mode_audits[m] = engine.get_dataset_audit(pid, pq_m)
+                            per_mode_summaries[m]["settled_rows"] = per_mode_audits[m]["settled_rows"]
+                            per_mode_summaries[m]["pending_rows"] = per_mode_audits[m]["pending_rows"]
+            except Exception as cdn_exc:
+                nba_cdn_sync = {"ok": False, "updated": False, "error": str(cdn_exc)}
+
+        updated_cfg = storage.load_sheets_config()
+        parts_msg = [
+            f"{m} ({s['total_rows']} بازی = {s['settled_rows']} تسویه + {s['pending_rows']} PENDING · تب {s.get('used_tab', '')})"
+            for m, s in per_mode_summaries.items()
+        ]
+        cdn_note = ""
+        if nba_cdn_sync and nba_cdn_sync.get("newly_settled_count"):
+            cdn_note = f" + آشتی زنده NBA CDN ({nba_cdn_sync['newly_settled_count']} بازی جدید تسویه شد)"
+        msg = f"همگام‌سازی Read-Only از Google Sheets انجام شد ({len(per_mode_summaries)} تب): " + " | ".join(parts_msg) + cdn_note
+
         return {
             "ok": True,
             "synced": True,
+            "synced_modes": list(per_mode_summaries.keys()),
+            "synced_count": len(per_mode_summaries),
             "message": msg,
-            "auth_mode": fn_auth,
-            "fullname_summary": fn_summary,
-            "tricode_summary": tr_summary,
-            "fullname_audit": fn_audit,
-            "tricode_audit": tr_audit,
+            "auth_mode": last_auth_mode,
+            "per_mode_summaries": per_mode_summaries,
+            "per_mode_audits": per_mode_audits,
+            "per_mode_errors": per_mode_errors,
+            "nba_cdn_sync": nba_cdn_sync,
+            "player_j1_summary": per_mode_summaries.get("PLAYER_J1"),
+            "scenario_c_summary": per_mode_summaries.get("SCENARIO_C"),
+            "scenario_b_summary": per_mode_summaries.get("SCENARIO_B"),
+            "fullname_summary": per_mode_summaries.get("FULL_NAME"),
+            "tricode_summary": per_mode_summaries.get("TRICODE"),
+            "player_j1_audit": per_mode_audits.get("PLAYER_J1"),
+            "scenario_c_audit": per_mode_audits.get("SCENARIO_C"),
+            "scenario_b_audit": per_mode_audits.get("SCENARIO_B"),
+            "fullname_audit": per_mode_audits.get("FULL_NAME"),
+            "tricode_audit": per_mode_audits.get("TRICODE"),
             "sheets_config": updated_cfg,
             "profiles_state": storage.load_profiles_state(),
         }
@@ -797,11 +996,16 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         active_id = state["active_profile_id"]
         fn_pq = storage.parquet_path(FULLNAME_PROFILE_ID)
         tr_pq = storage.parquet_path(TRICODE_PROFILE_ID)
+        pj1_pq = storage.parquet_path(PLAYER_J1_PROFILE_ID)
         pq_path = storage.parquet_path(active_id)
         audit: Optional[Dict[str, Any]] = None
         if pq_path.exists():
             full_audit = engine.get_dataset_audit(active_id, pq_path)
             audit = {k: v for k, v in full_audit.items() if k not in ("dates", "weekly_dates", "games_by_date")}
+        per_mode_has_pq = {
+            m: storage.parquet_path(mode_to_profile_id(m)).exists()
+            for m in DATASET_MODES
+        }
         return {
             "ok": True,
             "asset": ASSET_CODE,
@@ -810,17 +1014,28 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "service": SERVICE_CODE,
             "title": SERVICE_TITLE,
             "kalshi_enabled": KALSHI_ENABLED,
+            "dataset_modes": list(DATASET_MODES),
+            "default_dataset_mode": DEFAULT_DATASET_MODE,
             "gematria_modes": list(GEMATRIA_MODES),
+            "decision_engine_modes": list(DECISION_ENGINE_MODES),
+            "decision_engine_mode": storage.load_decision_engine_mode(),
+            "train_cutoff_date": TRAIN_CUTOFF_DATE,
+            "no_trade_policy": "ZERO_NO_TRADE_100PCT_COVERAGE",
             "version": __version__,
-            "architecture": "100% Database-Driven · Multi-Game 5-Season 113-Col Funnel · Zero Kalshi",
+            "architecture": "100% Database-Driven · 5-Mode Symmetric Priority Funnel + IDX_5_FORM Hybrid · Zero NO_TRADE",
             "duckdb_version": duckdb.__version__,
             "data_dir": str(storage.data_dir),
             "active_profile_id": active_id,
+            "per_mode_has_parquet": per_mode_has_pq,
+            "player_j1_has_parquet": pj1_pq.exists(),
             "fullname_has_parquet": fn_pq.exists(),
             "tricode_has_parquet": tr_pq.exists(),
             "has_service_account_env": bool(os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()),
             "sheets_configured": bool(sheets_cfg.get("spreadsheet_url")),
             "sheets_tabs": {
+                "player_j1_tab": sheets_cfg.get("player_j1_tab"),
+                "scenario_c_tab": sheets_cfg.get("scenario_c_tab"),
+                "scenario_b_tab": sheets_cfg.get("scenario_b_tab"),
                 "fullname_tab": sheets_cfg.get("fullname_tab"),
                 "tricode_tab": sheets_cfg.get("tricode_tab"),
                 "last_synced_at": sheets_cfg.get("last_synced_at"),
@@ -854,6 +1069,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 detail=str(sync_res.get("error") or sync_res.get("message") or "خطا در دریافت نتایج رسمی NBA"),
             )
 
+        _invalidate_profile_caches(req_pid)
         pid_resolved = str(sync_res.get("profile_id") or storage.load_profiles_state()["active_profile_id"])
         pq_path = storage.parquet_path(pid_resolved)
         audit = engine.get_dataset_audit(pid_resolved, pq_path) if pq_path.exists() else None
@@ -864,7 +1080,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "audit": audit,
         }
 
-    # ---- 5-Season 113-Column Google Sheets Config (`/app/data/sheets_config.json`) & Dual-Tab Atomic Sync ----
+    # ---- 5-Mode 113-Column Google Sheets Config (`/app/data/sheets_config.json`) & Unified Sync ----
     @app.get("/api/sheets/config")
     def api_get_sheets_config() -> Dict[str, Any]:
         return {
@@ -878,6 +1094,9 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         try:
             cfg = storage.save_sheets_config(
                 spreadsheet_url=payload.spreadsheet_url,
+                player_j1_tab=payload.player_j1_tab,
+                scenario_c_tab=payload.scenario_c_tab,
+                scenario_b_tab=payload.scenario_b_tab,
                 fullname_tab=payload.fullname_tab,
                 tricode_tab=payload.tricode_tab,
             )
@@ -887,7 +1106,10 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         sync_bundle = None
         if payload.sync_now and str(cfg.get("spreadsheet_url") or "").strip():
             try:
-                sync_bundle = _sync_both_5season_tabs_from_sheets()
+                sync_bundle = _sync_5modes_from_sheets(
+                    strict_all_requested=False,
+                    reconcile_nba_cdn=False,
+                )
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
 
@@ -904,10 +1126,16 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         payload: Optional[SheetsSyncRequest] = Body(default=None),
     ) -> Dict[str, Any]:
         try:
-            res = _sync_both_5season_tabs_from_sheets(
+            res = _sync_5modes_from_sheets(
                 override_url=payload.spreadsheet_url if payload else None,
+                override_pj1_tab=payload.player_j1_tab if payload else None,
+                override_sc_tab=payload.scenario_c_tab if payload else None,
+                override_sb_tab=payload.scenario_b_tab if payload else None,
                 override_fn_tab=payload.fullname_tab if payload else None,
                 override_tr_tab=payload.tricode_tab if payload else None,
+                target_modes=payload.modes if payload else None,
+                strict_all_requested=False,
+                reconcile_nba_cdn=bool(payload.reconcile_nba_cdn) if payload else True,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -918,7 +1146,81 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "price_sync": results_updater.get_status(),
         }
 
-    # ---- Smart NO_TRADE & Pre-Game MISMATCH_VETO Configurable Gate Endpoints ----
+    @app.post("/api/sheets/sync-all")
+    def api_sync_all_5_sheets_and_nba_cdn(
+        payload: Optional[SheetsSyncRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        """
+        Top-Bar Unified Sync Button:
+        Read-Only sync of all 5 Google Sheet tabs (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`, `FULL_NAME`, `TRICODE`
+        with automatic `113COL -> 94COL` fallback) into 5 isolated Parquet caches + live `cdn.nba.com` `Final` settlement.
+        """
+        try:
+            res = _sync_5modes_from_sheets(
+                override_url=payload.spreadsheet_url if payload else None,
+                override_pj1_tab=payload.player_j1_tab if payload else None,
+                override_sc_tab=payload.scenario_c_tab if payload else None,
+                override_sb_tab=payload.scenario_b_tab if payload else None,
+                override_fn_tab=payload.fullname_tab if payload else None,
+                override_tr_tab=payload.tricode_tab if payload else None,
+                target_modes=payload.modes if (payload and payload.modes) else list(DATASET_MODES),
+                strict_all_requested=True,
+                reconcile_nba_cdn=bool(payload.reconcile_nba_cdn) if payload else True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            **res,
+            "price_sync": results_updater.get_status(),
+        }
+
+    # ---- 3-Way Decision Engine Mode Switch (`HYBRID_ASTRO_FORM`, `PURE_ASTRO_94`, `CONTROL_FORM_ONLY`) ----
+    @app.get("/api/decision-engine")
+    def api_get_decision_engine() -> Dict[str, Any]:
+        cur = storage.load_decision_engine_mode()
+        return {
+            "ok": True,
+            "decision_engine_mode": cur,
+            "spec": DECISION_ENGINE_SPECS[cur],
+            "available_modes": list(DECISION_ENGINE_SPECS.values()),
+        }
+
+    @app.post("/api/decision-engine")
+    def api_set_decision_engine(payload: DecisionEngineConfigRequest) -> Dict[str, Any]:
+        saved = storage.save_decision_engine_mode(payload.decision_engine_mode)
+        cur = saved["decision_engine_mode"]
+        return {
+            "ok": True,
+            "decision_engine_mode": cur,
+            "updated_at": saved["updated_at"],
+            "spec": DECISION_ENGINE_SPECS[cur],
+            "available_modes": list(DECISION_ENGINE_SPECS.values()),
+        }
+
+    # ---- Top Dashboard: 100% Coverage (`NO_TRADE = 0`) 3-Tier Walk-Forward & PENDING Decision Desk ----
+    @app.get("/api/nba/walkforward-dashboard")
+    def api_nba_walkforward_dashboard(
+        timeframe: Optional[str] = Query(default=None),
+        dataset_mode: Optional[str] = Query(default=None),
+        profile_id: Optional[str] = Query(default=None),
+        decision_engine_mode: Optional[str] = Query(default=None),
+        pending_date: Optional[str] = Query(default=None),
+        pending_limit: int = Query(default=80),
+    ) -> Dict[str, Any]:
+        eff_m = dataset_mode or timeframe
+        return decision_coordinator.build_walkforward_dashboard_payload(
+            storage=storage,
+            smart_engine=smart_engine,
+            dataset_mode=eff_m,
+            profile_id=profile_id,
+            decision_engine_mode=decision_engine_mode,
+            pending_date=pending_date,
+            pending_limit=pending_limit,
+        )
+
+    # ---- Analytical Metadata Gate Config (Non-blocking; NO_TRADE = 0 always) ----
     @app.get("/api/gates/config")
     def api_get_signal_gates_config() -> Dict[str, Any]:
         return {
@@ -1000,13 +1302,18 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return {
             "ok": True,
             "columns_count": len(COLUMNS_94),
+            "derived_columns_count": len(DERIVED_COLUMNS),
+            "train_cutoff_date": TRAIN_CUTOFF_DATE,
+            "dataset_modes": list(DATASET_MODE_SPECS.values()),
+            "decision_engine_modes": list(DECISION_ENGINE_SPECS.values()),
             "groups": [{"id": gid, "title": title} for gid, title in GROUP_TITLES.items()],
             "drawers": [{"id": did, "title": title} for did, title in DRAWER_TITLES.items()],
             "key_grid_columns": KEY_GRID_COLUMNS,
             "columns": [c.to_dict() for c in COLUMNS_94],
+            "derived_columns": [c.to_dict() for c in DERIVED_COLUMNS],
         }
 
-    # ---- Profiles & Read-Only Google Sheet Sync / 94 & 113-Col XLSX & CSV Upload ----
+    # ---- Profiles & Isolated 5-Mode Read-Only Google Sheet Sync / 94 & 113-Col XLSX & CSV Upload ----
     @app.get("/api/profiles")
     def api_list_profiles(timeframe: Optional[str] = Query(default=None)) -> Dict[str, Any]:
         state = storage.load_profiles_state()
@@ -1032,11 +1339,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 gid=payload.gid,
                 gematria_mode=payload.gematria_mode,
             )
-            if prof["id"] in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID) and payload.spreadsheet_url.strip():
+            if prof["id"] in CORE_PROFILE_IDS and payload.spreadsheet_url.strip():
+                m_core = profile_id_to_mode(prof["id"])
                 storage.save_sheets_config(
                     spreadsheet_url=payload.spreadsheet_url.strip(),
-                    fullname_tab=payload.sheet_tab if prof["id"] == FULLNAME_PROFILE_ID else None,
-                    tricode_tab=payload.sheet_tab if prof["id"] == TRICODE_PROFILE_ID else None,
+                    tab_overrides={m_core: payload.sheet_tab} if payload.sheet_tab else None,
                 )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1045,9 +1352,14 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         sync_error = None
         if payload.auto_sync and str(prof.get("spreadsheet_url") or "").strip():
             try:
-                if prof["id"] in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID):
-                    dual = _sync_both_5season_tabs_from_sheets()
-                    sync_result = dual["tricode_summary"] if prof["id"] == TRICODE_PROFILE_ID else dual["fullname_summary"]
+                if prof["id"] in CORE_PROFILE_IDS:
+                    m_core = profile_id_to_mode(prof["id"])
+                    single = _sync_5modes_from_sheets(
+                        target_modes=[m_core],
+                        strict_all_requested=True,
+                        reconcile_nba_cdn=False,
+                    )
+                    sync_result = single["per_mode_summaries"].get(m_core)
                 else:
                     raw_rows, auth_mode = fetch_google_sheet_readonly(
                         spreadsheet_url_or_id=prof["spreadsheet_url"],
@@ -1057,8 +1369,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     pq_path = storage.parquet_path(prof["id"])
                     sync_result = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
                     storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
-                    engine.invalidate(prof["id"])
-                    smart_engine.invalidate(prof["id"])
+                    _invalidate_profile_caches(prof["id"])
             except Exception as exc:
                 sync_error = str(exc)
 
@@ -1085,8 +1396,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     def api_delete_profile(profile_id: str) -> Dict[str, Any]:
         try:
             state = storage.delete_profile(profile_id)
-            engine.invalidate(profile_id)
-            smart_engine.invalidate(profile_id)
+            _invalidate_profile_caches(profile_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return {"ok": True, **state}
@@ -1098,20 +1408,23 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
-        if prof["id"] in (FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID):
+        if prof["id"] in CORE_PROFILE_IDS:
+            m_core = profile_id_to_mode(prof["id"])
             try:
-                dual = _sync_both_5season_tabs_from_sheets()
+                single = _sync_5modes_from_sheets(
+                    target_modes=[m_core],
+                    strict_all_requested=True,
+                    reconcile_nba_cdn=True,
+                )
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
-            is_tri = prof["id"] == TRICODE_PROFILE_ID
             return {
                 "ok": True,
-                "message": dual["message"],
-                "summary": dual["tricode_summary"] if is_tri else dual["fullname_summary"],
-                "audit": dual["tricode_audit"] if is_tri else dual["fullname_audit"],
-                "fullname_audit": dual["fullname_audit"],
-                "tricode_audit": dual["tricode_audit"],
-                "sheets_config": dual["sheets_config"],
+                "message": single["message"],
+                "summary": single["per_mode_summaries"].get(m_core),
+                "audit": single["per_mode_audits"].get(m_core),
+                "per_mode_audits": single["per_mode_audits"],
+                "sheets_config": single["sheets_config"],
                 "profile": storage.get_profile(prof["id"]),
             }
 
@@ -1130,8 +1443,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             pq_path = storage.parquet_path(prof["id"])
             summary = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
             storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
-            engine.invalidate(prof["id"])
-            smart_engine.invalidate(prof["id"])
+            _invalidate_profile_caches(prof["id"])
             audit = engine.get_dataset_audit(prof["id"], pq_path)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1172,17 +1484,23 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 raise ValueError("فرمت فایل باید .xlsx یا .csv باشد.")
 
             pq_path = storage.parquet_path(prof["id"])
-            summary = rows_to_parquet(raw_rows, pq_path, source_label=f"upload:{used_sheet}")
+            ref_meta = _find_existing_reference_meta() if len(raw_rows[0]) < 100 else []
+            summary = rows_to_parquet(
+                raw_rows,
+                pq_path,
+                source_label=f"upload:{used_sheet}",
+                dataset_mode=prof.get("dataset_mode"),
+                fallback_reference_meta=ref_meta if ref_meta else None,
+            )
             storage.update_profile_sync_meta(prof["id"], f"upload:{used_sheet}")
-            engine.invalidate(prof["id"])
-            smart_engine.invalidate(prof["id"])
+            _invalidate_profile_caches(prof["id"])
             audit = engine.get_dataset_audit(prof["id"], pq_path)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"خطا در پردازش فایل آپلودشده: {exc}")
 
         return {
             "ok": True,
-            "message": f"فایل '{file.filename}' (تب '{used_sheet}') با موفقیت به جدول ۹۴ ستونی Parquet تبدیل و بارگذاری شد.",
+            "message": f"فایل '{file.filename}' (تب '{used_sheet}') با موفقیت در اسلات ایزوله '{prof['id']}' ذخیره شد.",
             "summary": summary,
             "audit": audit,
             "profile": storage.get_profile(prof["id"]),
@@ -1477,7 +1795,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/priority-chains")
     @app.get("/api/chains")
     def api_get_priority_chains(
-        timeframe: str = Query(default="FULL_NAME"),
+        timeframe: str = Query(default=DEFAULT_DATASET_MODE),
         gematria_mode: Optional[str] = Query(default=None),
         profile_id: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
@@ -1507,6 +1825,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+        decision_coordinator.invalidate(mode_to_profile_id(mode))
 
         col_defaults: Dict[str, Dict[str, Any]] = {}
         try:
@@ -1556,7 +1876,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.delete("/api/chains/{chain_id}")
     def api_delete_priority_chain_by_id(
         chain_id: str,
-        timeframe: str = Query(default="FULL_NAME"),
+        timeframe: str = Query(default=DEFAULT_DATASET_MODE),
     ) -> Dict[str, Any]:
         return api_save_priority_chain(
             ChainSaveRequest(delete_chain_id=chain_id, timeframe=timeframe)
@@ -1565,7 +1885,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/priority-chains/consensus")
     @app.get("/api/chains/consensus")
     def api_get_formula_consensus(
-        timeframe: str = Query(default="FULL_NAME"),
+        timeframe: str = Query(default=DEFAULT_DATASET_MODE),
         gematria_mode: Optional[str] = Query(default=None),
         target_date: Optional[str] = Query(default=None),
         target_game_id: Optional[str] = Query(default=None),
@@ -1587,7 +1907,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/ensemble-leaderboard")
     def api_get_ensemble_leaderboard(
         profile_id: Optional[str] = Query(default=None),
-        timeframe: str = Query(default="FULL_NAME"),
+        timeframe: str = Query(default=DEFAULT_DATASET_MODE),
         gematria_mode: Optional[str] = Query(default=None),
         target_date: Optional[str] = Query(default=None),
         target_game_id: Optional[str] = Query(default=None),
@@ -1695,7 +2015,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         min_s = payload.min_samples if payload.min_samples is not None else target_chain.get("min_samples", 5)
         max_c = payload.max_cap if payload.max_cap is not None else target_chain.get("max_cap")
         ord_m = payload.order_mode or target_chain.get("order_mode", "priority")
-        badge = payload.method_badge or target_chain.get("method_badge", "NBA-FULLNAME-BASE1")
+        badge = payload.method_badge or target_chain.get("method_badge", "NBA-PLAYERJ1-BASE1")
 
         res = smart_engine.run_auto_for_target(
             profile_id=prof["id"],
@@ -1716,6 +2036,19 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             consensus_sizing_enabled=payload.consensus_sizing_enabled,
             gates_config=storage.load_signal_gates_config(),
         )
+        try:
+            idx_ds = smart_engine._get_indexed(prof["id"], pq_path, timeframe=mode)
+            _, _, t_pos = idx_ds.resolve_target_pos(payload.target_date, payload.target_game_id)
+            res["decision_engine"] = decision_coordinator.get_single_game_decision_summary(
+                storage=storage,
+                smart_engine=smart_engine,
+                mode=mode,
+                profile_id=prof["id"],
+                parquet_path=pq_path,
+                target_pos=t_pos,
+            )
+        except Exception:
+            res["decision_engine"] = None
         return {"ok": True, "profile_id": prof["id"], **res}
 
     @app.get("/api/auto/run")
@@ -1801,6 +2134,53 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid optimizer payload: {exc}")
         return api_optimizer_optimize(parsed)
+
+    @app.post("/api/optimizer/discover-lock")
+    def api_optimizer_discover_and_lock(
+        payload: Optional[DiscoverLockRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        """
+        Out-of-Sample (`Train < 2026-10-01`, `Selection Bias = 0`) Priority Chain Discovery & Lock:
+        Discovers and locks top 3 diverse chains into isolated `پایه ۱`, `کشف ۱`, `کشف ۲` slots
+        for a single mode or all 5 modes (`mode="ALL"`).
+        """
+        req = payload or DiscoverLockRequest()
+        raw_m = (req.mode or "ALL").strip().upper()
+        if raw_m == "ALL":
+            modes_target = [
+                m for m in DATASET_MODES if storage.parquet_path(mode_to_profile_id(m)).exists()
+            ]
+            if not modes_target:
+                raise HTTPException(
+                    status_code=400,
+                    detail="هیچ تب داده‌ای همگام‌سازی نشده است؛ ابتدا ۵ تب را از Google Sheets همگام‌سازی کنید.",
+                )
+        else:
+            modes_target = [normalize_dataset_mode(raw_m)]
+
+        results_by_mode: Dict[str, Any] = {}
+        for m in modes_target:
+            try:
+                res_m = smart_engine.discover_and_lock_mode_chains(
+                    storage=storage,
+                    mode=m,
+                    min_samples=req.min_samples,
+                    max_steps=req.max_steps,
+                )
+                decision_coordinator.invalidate(mode_to_profile_id(m))
+                results_by_mode[m] = res_m
+            except Exception as exc:
+                if raw_m != "ALL":
+                    raise HTTPException(status_code=400, detail=str(exc))
+                results_by_mode[m] = {"ok": False, "dataset_mode": m, "error": str(exc)}
+
+        return {
+            "ok": True,
+            "train_cutoff_date": TRAIN_CUTOFF_DATE,
+            "selection_bias": 0,
+            "locked_modes": [m for m, r in results_by_mode.items() if r.get("ok")],
+            "results_by_mode": results_by_mode,
+        }
 
     # ---- Serve Compiled React SPA in Single-Container Production Mode ----
     if FRONTEND_DIST.exists():

@@ -1,6 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Database, FileSpreadsheet, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
-import { DatasetProfile, GematriaMode, SheetsConfig } from '../types';
+import {
+  CORE_LOCKED_PROFILE_IDS,
+  DATASET_MODE_META,
+  DATASET_MODES_ORDER,
+  DatasetMode,
+  DatasetProfile,
+  GematriaMode,
+  SheetsConfig,
+} from '../types';
 
 interface Props {
   isOpen: boolean;
@@ -12,6 +20,9 @@ interface Props {
   isSyncingSheets?: boolean;
   onSaveSheetsConfig: (payload: {
     spreadsheet_url: string;
+    player_j1_tab: string;
+    scenario_c_tab: string;
+    scenario_b_tab: string;
     fullname_tab: string;
     tricode_tab: string;
     sync_now: boolean;
@@ -42,16 +53,25 @@ export const ProfileSettingsModal: React.FC<Props> = ({
   onDeleteProfile,
 }) => {
   const [wbUrl, setWbUrl] = useState(sheetsConfig?.spreadsheet_url || '');
+  const [pj1Tab, setPj1Tab] = useState(
+    sheetsConfig?.player_j1_tab || DATASET_MODE_META.PLAYER_J1.primary_tab
+  );
+  const [scTab, setScTab] = useState(
+    sheetsConfig?.scenario_c_tab || DATASET_MODE_META.SCENARIO_C.primary_tab
+  );
+  const [sbTab, setSbTab] = useState(
+    sheetsConfig?.scenario_b_tab || DATASET_MODE_META.SCENARIO_B.primary_tab
+  );
   const [fnTab, setFnTab] = useState(
-    sheetsConfig?.fullname_tab || 'NBA_113COL_UPLOADER_FULLNAME'
+    sheetsConfig?.fullname_tab || DATASET_MODE_META.FULL_NAME.primary_tab
   );
   const [trTab, setTrTab] = useState(
-    sheetsConfig?.tricode_tab || 'NBA_113COL_UPLOADER_TRICODE'
+    sheetsConfig?.tricode_tab || DATASET_MODE_META.TRICODE.primary_tab
   );
   const [savingSheets, setSavingSheets] = useState(false);
 
   const [name, setName] = useState('');
-  const [gematriaMode, setGematriaMode] = useState<GematriaMode>('FULL_NAME');
+  const [gematriaMode, setGematriaMode] = useState<DatasetMode>('PLAYER_J1');
   const [sheetUrl, setSheetUrl] = useState('');
   const [sheetTab, setSheetTab] = useState('');
   const [autoSync, setAutoSync] = useState(false);
@@ -60,8 +80,11 @@ export const ProfileSettingsModal: React.FC<Props> = ({
   useEffect(() => {
     if (isOpen) {
       setWbUrl(sheetsConfig?.spreadsheet_url || '');
-      setFnTab(sheetsConfig?.fullname_tab || 'NBA_113COL_UPLOADER_FULLNAME');
-      setTrTab(sheetsConfig?.tricode_tab || 'NBA_113COL_UPLOADER_TRICODE');
+      setPj1Tab(sheetsConfig?.player_j1_tab || DATASET_MODE_META.PLAYER_J1.primary_tab);
+      setScTab(sheetsConfig?.scenario_c_tab || DATASET_MODE_META.SCENARIO_C.primary_tab);
+      setSbTab(sheetsConfig?.scenario_b_tab || DATASET_MODE_META.SCENARIO_B.primary_tab);
+      setFnTab(sheetsConfig?.fullname_tab || DATASET_MODE_META.FULL_NAME.primary_tab);
+      setTrTab(sheetsConfig?.tricode_tab || DATASET_MODE_META.TRICODE.primary_tab);
     }
   }, [isOpen, sheetsConfig]);
 
@@ -72,8 +95,11 @@ export const ProfileSettingsModal: React.FC<Props> = ({
     try {
       await onSaveSheetsConfig({
         spreadsheet_url: wbUrl.trim(),
-        fullname_tab: fnTab.trim() || 'NBA_113COL_UPLOADER_FULLNAME',
-        tricode_tab: trTab.trim() || 'NBA_113COL_UPLOADER_TRICODE',
+        player_j1_tab: pj1Tab.trim() || DATASET_MODE_META.PLAYER_J1.primary_tab,
+        scenario_c_tab: scTab.trim() || DATASET_MODE_META.SCENARIO_C.primary_tab,
+        scenario_b_tab: sbTab.trim() || DATASET_MODE_META.SCENARIO_B.primary_tab,
+        fullname_tab: fnTab.trim() || DATASET_MODE_META.FULL_NAME.primary_tab,
+        tricode_tab: trTab.trim() || DATASET_MODE_META.TRICODE.primary_tab,
         sync_now: syncNow,
       });
       if (syncNow) {
@@ -113,12 +139,12 @@ export const ProfileSettingsModal: React.FC<Props> = ({
       data-testid="sheets-settings-modal"
       className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-[2px] flex items-center justify-center p-4"
     >
-      <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden text-slate-900">
+      <div className="w-full max-w-3xl bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden text-slate-900">
         <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
             <h3 className="text-sm font-extrabold text-slate-900">
-              تنظیمات «به‌روزرسانی از شیت‌ها» · دیتاست ۵ فصله ۱۱۳ ستونی NBA (FULL_NAME و TRICODE)
+              تنظیمات Read-Only هر ۵ تب آپلودر Google Sheets و ۵ اسلات ایزوله در /app/data
             </h3>
           </div>
           <button
@@ -131,12 +157,11 @@ export const ProfileSettingsModal: React.FC<Props> = ({
         </div>
 
         <div className="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
-          {/* Primary Section: 5-Season 113-Column Google Sheet Config (/app/data/sheets_config.json) */}
           <div className="rounded-xl p-4 bg-gradient-to-br from-emerald-50/75 via-white to-sky-50/50 border border-emerald-300 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="font-extrabold text-slate-900 flex items-center gap-1.5">
                 <Database className="w-4 h-4 text-emerald-700" />
-                <span>اتصال مستقیم به شیت ۵ فصله NBA (ذخیره در /app/data/sheets_config.json)</span>
+                <span>اتصال ۱۰۰٪ Read-Only به ۵ تب شیت ۵ فصله NBA (/app/data/sheets_config.json)</span>
               </div>
               <span
                 className={`px-2 py-0.5 rounded font-mono font-bold ltr-num text-[11px] ${
@@ -151,7 +176,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
               </span>
             </div>
 
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <label className="block text-[11px] font-bold text-slate-700">
                 آدرس یا شناسه گوگل‌شیت ۵ فصله (Google Sheet URL / ID):
               </label>
@@ -167,10 +192,52 @@ export const ProfileSettingsModal: React.FC<Props> = ({
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              <div className="space-y-1">
+                <label className="block text-[11px] font-extrabold text-emerald-800">
+                  ۱. PLAYER_J1 ★ (فالبک: NBA_94COL_PLAYER_J1):
+                </label>
+                <input
+                  id="input-sheets-player-j1-tab"
+                  type="text"
+                  dir="ltr"
+                  value={pj1Tab}
+                  onChange={(e) => setPj1Tab(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-emerald-400 text-xs font-mono font-bold ltr-num"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-violet-800">
+                  ۲. SCENARIO_C (تیم+استادیوم+ASC/DSC):
+                </label>
+                <input
+                  id="input-sheets-scenario-c-tab"
+                  type="text"
+                  dir="ltr"
+                  value={scTab}
+                  onChange={(e) => setScTab(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-violet-300 text-xs font-mono font-bold ltr-num"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-purple-800">
+                  ۳. SCENARIO_B (تیم+استادیوم بدون افق):
+                </label>
+                <input
+                  id="input-sheets-scenario-b-tab"
+                  type="text"
+                  dir="ltr"
+                  value={sbTab}
+                  onChange={(e) => setSbTab(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-purple-300 text-xs font-mono font-bold ltr-num"
+                />
+              </div>
+
               <div className="space-y-1">
                 <label className="block text-[11px] font-bold text-orange-800">
-                  تب ۱۱۳ ستونی حالت FULL_NAME:
+                  ۴. FULL_NAME (نام کامل تک‌لایه):
                 </label>
                 <input
                   id="input-sheets-fullname-tab"
@@ -178,12 +245,13 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                   dir="ltr"
                   value={fnTab}
                   onChange={(e) => setFnTab(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-orange-300 text-xs font-mono font-bold ltr-num focus:outline-none focus:ring-1 focus:ring-orange-500"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-orange-300 text-xs font-mono font-bold ltr-num"
                 />
               </div>
+
               <div className="space-y-1">
                 <label className="block text-[11px] font-bold text-indigo-800">
-                  تب ۱۱۳ ستونی حالت TRICODE:
+                  ۵. TRICODE (کد ۳حرفی تک‌لایه):
                 </label>
                 <input
                   id="input-sheets-tricode-tab"
@@ -191,7 +259,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                   dir="ltr"
                   value={trTab}
                   onChange={(e) => setTrTab(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-indigo-300 text-xs font-mono font-bold ltr-num focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-indigo-300 text-xs font-mono font-bold ltr-num"
                 />
               </div>
             </div>
@@ -212,7 +280,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                 className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800 flex items-center gap-1.5 disabled:opacity-50"
               >
                 <Save className="w-3.5 h-3.5 text-slate-600" />
-                <span>ذخیره تنظیمات شیت</span>
+                <span>ذخیره تنظیمات ۵ تب</span>
               </button>
 
               <button
@@ -226,8 +294,8 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                 <RefreshCw className={`w-3.5 h-3.5 ${busySheets ? 'animate-spin' : ''}`} />
                 <span>
                   {busySheets
-                    ? 'در حال دریافت ۶,۱۵۴ بازی هر دو تب...'
-                    : 'ذخیره و به‌روزرسانی از شیت‌ها (FULL_NAME + TRICODE)'}
+                    ? 'در حال همگام‌سازی هر ۵ تب...'
+                    : 'ذخیره و همگام‌سازی هر ۵ تب از Google Sheets'}
                 </span>
               </button>
             </div>
@@ -236,21 +304,20 @@ export const ProfileSettingsModal: React.FC<Props> = ({
           <div className="space-y-2">
             {profiles.map((p) => {
               const isActive = p.id === activeProfileId;
-              const isLockedCore = p.id === 'nba_fullname' || p.id === 'nba_tricode';
+              const isLockedCore = CORE_LOCKED_PROFILE_IDS.includes(p.id);
+              const modeBadge = p.dataset_mode || p.gematria_mode || 'PLAYER_J1';
               return (
                 <div
                   key={p.id}
                   className={`rounded-lg p-3 border flex flex-wrap items-center justify-between gap-2 ${
-                    isActive
-                      ? 'bg-orange-50/70 border-orange-300'
-                      : 'bg-white border-slate-200'
+                    isActive ? 'bg-emerald-50/70 border-emerald-400' : 'bg-white border-slate-200'
                   }`}
                 >
                   <div className="space-y-0.5 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-bold text-slate-800">{p.name}</span>
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-amber-300 font-mono font-bold">
-                        {p.gematria_mode || (p.id.includes('tricode') ? 'TRICODE' : 'FULL_NAME')}
+                        {modeBadge}
                       </span>
                       <span
                         className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
@@ -259,11 +326,12 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                             : 'bg-amber-100 text-amber-900'
                         }`}
                       >
-                        {p.has_parquet ? 'Parquet آماده' : 'خالی — آماده به‌روزرسانی از شیت‌ها یا آپلود اکسل'}
+                        {p.has_parquet ? 'Parquet ایزوله آماده ✓' : 'خالی — آماده سینک یا آپلود'}
                       </span>
                     </div>
-                    <div className="text-[11px] text-slate-500 ltr-num truncate max-w-md">
-                      Tab: <span className="font-mono text-slate-700">{p.sheet_tab || '—'}</span> · Source:{' '}
+                    <div className="text-[11px] text-slate-500 ltr-num truncate max-w-xl">
+                      Tab: <span className="font-mono text-slate-700">{p.sheet_tab || '—'}</span> · Fallback:{' '}
+                      <span className="font-mono text-slate-600">{p.fallback_tab || '—'}</span> · Source:{' '}
                       <span className="text-orange-700 font-medium">
                         {p.last_sync_source || 'Clean Empty Boot'}
                       </span>
@@ -272,7 +340,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
 
                   <div className="flex items-center gap-1.5">
                     {isActive ? (
-                      <span className="px-2.5 py-1 rounded bg-orange-600 text-white font-semibold text-xs flex items-center gap-1">
+                      <span className="px-2.5 py-1 rounded bg-emerald-600 text-white font-semibold text-xs flex items-center gap-1">
                         <Check className="w-3.5 h-3.5" />
                         <span>فعال</span>
                       </span>
@@ -303,7 +371,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
 
           <form onSubmit={handleSubmit} className="space-y-3 pt-3 border-t border-slate-200">
             <h4 className="text-xs font-bold text-slate-700">
-              افزودن پروفایل سفارشی تحقیقاتی NBA (۹۴/۱۱۳ ستونی):
+              افزودن پروفایل سفارشی تحقیقاتی NBA (ایزوله در /app/data/datasets/):
             </h4>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <input
@@ -311,16 +379,19 @@ export const ProfileSettingsModal: React.FC<Props> = ({
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="نام نمایشی (مثلاً NBA Custom 113-Col)"
-                className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs focus:outline-none focus:ring-1 focus:ring-orange-500"
+                placeholder="نام نمایشی (مثلاً NBA Custom J1 Test)"
+                className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs"
               />
               <select
                 value={gematriaMode}
-                onChange={(e) => setGematriaMode(e.target.value as GematriaMode)}
-                className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-orange-500"
+                onChange={(e) => setGematriaMode(e.target.value as DatasetMode)}
+                className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs font-bold"
               >
-                <option value="FULL_NAME">حالت جمتریا: FULL_NAME (نام کامل تیم)</option>
-                <option value="TRICODE">حالت جمتریا: TRICODE (کد ۳حرفی)</option>
+                {DATASET_MODES_ORDER.map((m) => (
+                  <option key={m} value={m}>
+                    {DATASET_MODE_META[m].short_fa} — {DATASET_MODE_META[m].subtitle_fa}
+                  </option>
+                ))}
               </select>
             </div>
             <input
@@ -328,21 +399,21 @@ export const ProfileSettingsModal: React.FC<Props> = ({
               value={sheetUrl}
               onChange={(e) => setSheetUrl(e.target.value)}
               placeholder="Google Sheet URL / Spreadsheet ID (اختیاری)"
-              className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-orange-500"
+              className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num"
             />
             <input
               type="text"
               value={sheetTab}
               onChange={(e) => setSheetTab(e.target.value)}
               placeholder="Sheet Tab Name (اختیاری)"
-              className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num focus:outline-none focus:ring-1 focus:ring-orange-500"
+              className="w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs ltr-num"
             />
             <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
               <input
                 type="checkbox"
                 checked={autoSync}
                 onChange={(e) => setAutoSync(e.target.checked)}
-                className="accent-orange-600"
+                className="accent-emerald-600"
               />
               <span>در صورت وارد کردن آدرس شیت، بلافاصله Sync Read-Only انجام شود</span>
             </label>
@@ -357,7 +428,7 @@ export const ProfileSettingsModal: React.FC<Props> = ({
               <button
                 type="submit"
                 disabled={submitting}
-                className="px-3.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
+                className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>افزودن پروفایل</span>

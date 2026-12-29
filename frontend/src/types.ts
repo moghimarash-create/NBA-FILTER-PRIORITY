@@ -1,6 +1,118 @@
 export type ActiveTab = 'manual' | 'auto' | 'weekly' | 'optimizer' | 'daily_report';
-export type GematriaMode = 'FULL_NAME' | 'TRICODE';
-export type TimeframeMode = GematriaMode;
+export type DatasetMode = 'PLAYER_J1' | 'SCENARIO_C' | 'SCENARIO_B' | 'FULL_NAME' | 'TRICODE';
+export type GematriaMode = DatasetMode;
+export type TimeframeMode = DatasetMode;
+export type DecisionEngineMode = 'HYBRID_ASTRO_FORM' | 'PURE_ASTRO_94' | 'CONTROL_FORM_ONLY';
+
+export interface DatasetModeMetaItem {
+  mode: DatasetMode;
+  profile_id: string;
+  base1_id: string;
+  disc1_id: string;
+  disc2_id: string;
+  default_ensemble_id: string;
+  short_fa: string;
+  subtitle_fa: string;
+  primary_tab: string;
+  fallback_tab: string;
+  badge_prefix: string;
+  is_differential: boolean;
+  is_default: boolean;
+}
+
+export const DATASET_MODES_ORDER: readonly DatasetMode[] = [
+  'PLAYER_J1',
+  'SCENARIO_C',
+  'SCENARIO_B',
+  'FULL_NAME',
+  'TRICODE',
+];
+
+export const DATASET_MODE_META: Record<DatasetMode, DatasetModeMetaItem> = {
+  PLAYER_J1: {
+    mode: 'PLAYER_J1',
+    profile_id: 'nba_player_j1',
+    base1_id: 'nba-player-j1-base-1',
+    disc1_id: 'player_j1_discovery_1',
+    disc2_id: 'player_j1_discovery_2',
+    default_ensemble_id: 'player_j1_ens_ref3_aligned',
+    short_fa: 'PLAYER_J1 ★',
+    subtitle_fa: '۱۲+۱ بازیکن با فرمول J1 (تفاضلی)',
+    primary_tab: 'NBA_113COL_UPLOADER_PLAYER_J1',
+    fallback_tab: 'NBA_94COL_PLAYER_J1',
+    badge_prefix: 'NBA-PLAYERJ1',
+    is_differential: true,
+    is_default: true,
+  },
+  SCENARIO_C: {
+    mode: 'SCENARIO_C',
+    profile_id: 'nba_scenario_c',
+    base1_id: 'nba-scenario-c-base-1',
+    disc1_id: 'scenario_c_discovery_1',
+    disc2_id: 'scenario_c_discovery_2',
+    default_ensemble_id: 'scenario_c_ens_ref3_aligned',
+    short_fa: 'SCENARIO_C',
+    subtitle_fa: 'تیم + استادیوم + قطب افق ASC/DSC',
+    primary_tab: 'NBA_113COL_UPLOADER_SCENARIO_C',
+    fallback_tab: 'NBA_94COL_SCENARIO_C',
+    badge_prefix: 'NBA-SCENARIOC',
+    is_differential: true,
+    is_default: false,
+  },
+  SCENARIO_B: {
+    mode: 'SCENARIO_B',
+    profile_id: 'nba_scenario_b',
+    base1_id: 'nba-scenario-b-base-1',
+    disc1_id: 'scenario_b_discovery_1',
+    disc2_id: 'scenario_b_discovery_2',
+    default_ensemble_id: 'scenario_b_ens_ref3_aligned',
+    short_fa: 'SCENARIO_B',
+    subtitle_fa: 'تیم + استادیوم بدون افق (تفاضلی)',
+    primary_tab: 'NBA_113COL_UPLOADER_SCENARIO_B',
+    fallback_tab: 'NBA_94COL_SCENARIO_B',
+    badge_prefix: 'NBA-SCENARIOB',
+    is_differential: true,
+    is_default: false,
+  },
+  FULL_NAME: {
+    mode: 'FULL_NAME',
+    profile_id: 'nba_fullname',
+    base1_id: 'nba-fullname-base-1',
+    disc1_id: 'fullname_discovery_1',
+    disc2_id: 'fullname_discovery_2',
+    default_ensemble_id: 'ens_ref3_aligned',
+    short_fa: 'FULL_NAME',
+    subtitle_fa: 'تک‌لایه نام کامل ۳۰ تیم',
+    primary_tab: 'NBA_113COL_UPLOADER_FULLNAME',
+    fallback_tab: 'NBA_94COL_FULLNAME',
+    badge_prefix: 'NBA-FULLNAME',
+    is_differential: false,
+    is_default: false,
+  },
+  TRICODE: {
+    mode: 'TRICODE',
+    profile_id: 'nba_tricode',
+    base1_id: 'nba-tricode-base-1',
+    disc1_id: 'tricode_discovery_1',
+    disc2_id: 'tricode_discovery_2',
+    default_ensemble_id: 'tricode_ens_ref3_aligned',
+    short_fa: 'TRICODE',
+    subtitle_fa: 'تک‌لایه کد ۳حرفی ۳۰ تیم',
+    primary_tab: 'NBA_113COL_UPLOADER_TRICODE',
+    fallback_tab: 'NBA_94COL_TRICODE',
+    badge_prefix: 'NBA-TRICODE',
+    is_differential: false,
+    is_default: false,
+  },
+};
+
+export const CORE_LOCKED_PROFILE_IDS: readonly string[] = [
+  'nba_player_j1',
+  'nba_scenario_c',
+  'nba_scenario_b',
+  'nba_fullname',
+  'nba_tricode',
+];
 
 export interface ColumnSchemaItem {
   index: number;
@@ -20,11 +132,16 @@ export interface DatasetProfile {
   id: string;
   name: string;
   symbol: string;
+  dataset_mode?: DatasetMode;
   gematria_mode?: GematriaMode;
+  is_differential?: boolean;
+  short_label_fa?: string;
   spreadsheet_url: string;
   spreadsheet_id: string;
   sheet_tab: string;
   gid?: string | null;
+  fallback_tab?: string;
+  fallback_gid?: string;
   auto_sync_sheets?: boolean;
   is_default: boolean;
   has_parquet?: boolean;
@@ -421,7 +538,7 @@ export interface ManualDayResponse {
 
 export interface ChainStep {
   col_key: string;
-  mode: 'exact' | 'range';
+  mode: 'exact' | 'range' | 'sign_range';
   tolerance: number;
   enabled: boolean;
   label?: string;
@@ -430,11 +547,18 @@ export interface ChainStep {
 export interface ColumnDefaultTolerance {
   col_key: string;
   eligible: boolean;
-  mode: 'exact' | 'range';
+  mode: 'exact' | 'range' | 'sign_range';
   tolerance: number;
   has_numeric_bounds: boolean;
   excel_min: number | null;
   excel_max: number | null;
+  sign_quantiles?: {
+    q33: number;
+    q50: number;
+    q67: number;
+    train_nonzero_n: number;
+    train_cutoff_date: string;
+  } | null;
   family_key: string;
   family_label: string;
 }
@@ -997,22 +1121,45 @@ export interface PriceSyncResponse {
 export interface SheetsConfig {
   spreadsheet_url: string;
   spreadsheet_id: string;
+  player_j1_tab?: string;
+  scenario_c_tab?: string;
+  scenario_b_tab?: string;
   fullname_tab: string;
   tricode_tab: string;
+  tabs?: Record<
+    string,
+    {
+      primary_tab: string;
+      primary_gid: string;
+      fallback_tab: string;
+      fallback_gid: string;
+    }
+  >;
   auto_sync_sheets: boolean;
   last_synced_at: string | null;
   last_sync_source: string | null;
+  per_mode_sync?: Record<string, Record<string, unknown>>;
 }
 
 export interface SheetsSyncResponse {
   ok: boolean;
+  synced?: boolean;
+  synced_modes?: DatasetMode[];
+  synced_count?: number;
   message: string;
   auth_mode?: string;
+  per_mode_audits?: Partial<Record<DatasetMode, DatasetAudit>>;
+  per_mode_errors?: Record<string, string>;
+  nba_cdn_sync?: Record<string, unknown> | null;
+  player_j1_audit?: DatasetAudit | null;
+  scenario_c_audit?: DatasetAudit | null;
+  scenario_b_audit?: DatasetAudit | null;
   fullname_audit?: DatasetAudit | null;
   tricode_audit?: DatasetAudit | null;
   sheets_config?: SheetsConfig;
   profiles_state?: {
     active_profile_id: string;
+    decision_engine_mode?: DecisionEngineMode;
     sheets_config?: SheetsConfig;
     profiles: DatasetProfile[];
   };
@@ -1474,4 +1621,240 @@ export interface AnalyticsReportResponse {
     dual_actionable?: boolean;
   }>;
   query_ms: number;
+}
+
+// ---- 3-Way Decision Engine, 100% Coverage (`NO_TRADE = 0`) 3-Tier Walk-Forward & PENDING Decision Desk ----
+export interface DecisionEngineSpecItem {
+  mode: DecisionEngineMode;
+  title_fa: string;
+  short_fa: string;
+  description_fa: string;
+}
+
+export interface WalkForwardTierItem {
+  tier_key: 'TIER_1' | 'TIER_2' | 'TIER_3';
+  tier_num: 1 | 2 | 3;
+  label_fa: string;
+  short_fa: string;
+  badge_tone: string;
+  total: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  share_pct: number;
+}
+
+export interface WalkForwardWindowSummary {
+  window_key: string;
+  title_fa: string;
+  subtitle_fa: string;
+  start_date: string | null;
+  end_date: string | null;
+  n_settled: number;
+  n_predicted: number;
+  no_trade_count: number;
+  coverage_pct: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  brier_score: number | null;
+  home_up: {
+    predicted: number;
+    wins: number;
+    losses: number;
+    win_rate_pct: number;
+    share_pct: number;
+  };
+  away_down: {
+    predicted: number;
+    wins: number;
+    losses: number;
+    win_rate_pct: number;
+    share_pct: number;
+  };
+  tiers: {
+    TIER_1: WalkForwardTierItem;
+    TIER_2: WalkForwardTierItem;
+    TIER_3: WalkForwardTierItem;
+  };
+  tier_sum_check: number;
+  monotonic_health: {
+    is_strict_monotonic: boolean;
+    is_t1_ge_t3: boolean;
+    t1_minus_t3_pct: number;
+    status: 'MONOTONIC_HEALTHY' | 'PARTIAL_POSITIVE' | 'NON_MONOTONIC';
+    label_fa: string;
+  };
+  consensus_meta: {
+    unanimous_3of3: {
+      total: number;
+      wins: number;
+      losses: number;
+      win_rate_pct: number;
+      share_pct: number;
+    };
+    majority_2of3: {
+      total: number;
+      wins: number;
+      losses: number;
+      win_rate_pct: number;
+      share_pct: number;
+    };
+  };
+}
+
+export interface Idx5FormGameMeta {
+  home_idx_5_form: number;
+  away_idx_5_form: number;
+  idx_5_form_diff: number;
+  home_pyth_pct: number;
+  away_pyth_pct: number;
+  home_host_record: string;
+  away_road_record: string;
+  home_host_win_pct: number;
+  away_road_win_pct: number;
+  home_last15_record: string;
+  away_last15_record: string;
+  home_last15_net_pts: number;
+  away_last15_net_pts: number;
+  home_rest_days: number;
+  away_rest_days: number;
+  home_is_b2b: boolean;
+  away_is_b2b: boolean;
+  form_logit?: number;
+  form_prob_up_pct?: number;
+}
+
+export interface SingleEngineGameVerdict {
+  engine_mode: DecisionEngineMode;
+  predicted_dir: 'UP' | 'DOWN';
+  no_trade: boolean;
+  predicted_team_tricode: string;
+  predicted_team_full_name: string;
+  predicted_label_fa: string;
+  model_prob_up_pct: number;
+  margin_from_50_pct: number;
+  fair_prob_pct: number;
+  fair_cents: number;
+  fair_up_cents: number;
+  fair_down_cents: number;
+  tier_key: 'TIER_1' | 'TIER_2' | 'TIER_3';
+  tier_num: 1 | 2 | 3;
+  tier_label_fa: string;
+  tier_short_fa: string;
+  outcome: 'WIN' | 'LOSS' | 'PENDING';
+}
+
+export interface GameDecisionCard extends SingleEngineGameVerdict {
+  game_id: string;
+  row_order: number;
+  date: string;
+  matchup: string;
+  away_tricode: string;
+  home_tricode: string;
+  away_full_name: string;
+  home_full_name: string;
+  arena_name: string;
+  arena_city: string;
+  start_time_utc: string;
+  start_time_et: string;
+  start_time_local: string;
+  actual_dir: string;
+  away_score: number | null;
+  home_score: number | null;
+  margin: number | null;
+  idx_5_form: Idx5FormGameMeta;
+  astro_twins: {
+    astro_predicted_dir: 'UP' | 'DOWN';
+    up_twins: number;
+    down_twins: number;
+    total_twins: number;
+    raw_purity_pct: number;
+    agree_count: number;
+    total_members: number;
+    vote_label: string;
+    consensus_tier: '3/3' | '2/3';
+    is_3of3: boolean;
+    member_chains: Array<{
+      slot_index: number;
+      chain_id: string;
+      short_label: string;
+      predicted_dir: 'UP' | 'DOWN';
+      confidence_pct: number;
+      up_count: number;
+      down_count: number;
+      final_count: number;
+    }>;
+  };
+  engines_comparison: Record<DecisionEngineMode, SingleEngineGameVerdict>;
+}
+
+export interface WalkForwardDashboardResponse {
+  ok: boolean;
+  has_data: boolean;
+  dataset_mode: DatasetMode;
+  dataset_mode_spec?: Record<string, unknown>;
+  is_differential?: boolean;
+  profile_id: string;
+  decision_engine_mode: DecisionEngineMode;
+  decision_engine_spec: DecisionEngineSpecItem;
+  all_engine_specs: DecisionEngineSpecItem[];
+  train_cutoff_date: string;
+  total_rows?: number;
+  settled_rows?: number;
+  pending_rows?: number;
+  last_settled_date?: string | null;
+  no_trade_count: number;
+  coverage_pct: number;
+  tier_thresholds_locked?: {
+    train_cutoff_date: string;
+    q33_margin: number;
+    q67_margin: number;
+    tier1_min_prob_pct: number;
+    tier2_min_prob_pct: number;
+  };
+  idx5_calibration?: Record<string, unknown>;
+  hybrid_calibration?: Record<string, unknown>;
+  active_chain_id?: string;
+  active_chain_name?: string;
+  ref3_ensemble_id?: string;
+  windows: WalkForwardWindowSummary[];
+  engines_matrix: Record<
+    DecisionEngineMode,
+    {
+      engine_mode: DecisionEngineMode;
+      spec: DecisionEngineSpecItem;
+      train_q33_margin: number;
+      train_q67_margin: number;
+      train_q33_prob_pct: number;
+      train_q67_prob_pct: number;
+      windows: Record<string, WalkForwardWindowSummary>;
+    }
+  >;
+  lift_by_window?: Record<
+    string,
+    {
+      hybrid_win_rate_pct: number;
+      control_form_win_rate_pct: number;
+      pure_astro_win_rate_pct: number;
+      lift_vs_form_pct: number;
+      lift_vs_pure_astro_pct: number;
+      tier1_lift_vs_form_pct: number;
+    }
+  >;
+  next_slate_date?: string | null;
+  next_slate_games_count?: number;
+  pending_dates: string[];
+  selected_pending_date: string | null;
+  pending_games: GameDecisionCard[];
+  tonight_games?: GameDecisionCard[];
+  query_ms: number;
+}
+
+export interface DiscoverLockResponse {
+  ok: boolean;
+  train_cutoff_date: string;
+  selection_bias: number;
+  locked_modes: DatasetMode[];
+  results_by_mode: Record<string, Record<string, unknown>>;
 }

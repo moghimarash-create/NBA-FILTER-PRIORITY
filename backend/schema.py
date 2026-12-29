@@ -223,9 +223,79 @@ COLUMNS_94: List[ColumnSpec] = [
 assert len(COLUMNS_94) == 94, f"Expected 94 columns, got {len(COLUMNS_94)}"
 assert COLUMNS_94[0].excel_letter == "A" and COLUMNS_94[-1].excel_letter == "CP"
 
+# First-class derived differential BCD feature (replaces Spread_C_vs_B in differential modes)
+NET_BCD_TOTAL_SPEC = ColumnSpec(
+    index=95,
+    excel_letter="BCD+",
+    col_key="Net_BCD_Total",
+    name="Net_BCD_Total",
+    persian_label="مجموع خالص کانال‌های سه‌گانه (B+C+D)",
+    group_id=4,
+    group_title=GROUP_TITLES[4],
+    drawer_id=4,
+    drawer_title=DRAWER_TITLES[4],
+    kind="numeric",
+    has_numeric=True,
+    is_outcome=False,
+    scanner_eligible=False,
+    collinear_group=None,
+)
+DERIVED_COLUMNS: List[ColumnSpec] = [NET_BCD_TOTAL_SPEC]
+
+# Columns in differential modes (PLAYER_J1, SCENARIO_C, SCENARIO_B) that carry signed (<0 Away vs >0 Home) values
+# around zero and MUST use symmetric sign-preserving binning (`sign_range`) locked strictly on Train < 2026-10-01.
+DIFFERENTIAL_SIGNED_COL_KEYS: frozenset[str] = frozenset(
+    {
+        "Fire_Score",
+        "Earth_Score",
+        "Air_Score",
+        "Water_Score",
+        "Fire_Count",
+        "Earth_Count",
+        "Air_Count",
+        "Water_Count",
+        "Yang_Score",
+        "Yin_Score",
+        "Net_Polarity",
+        "Channel_B_Score",
+        "Channel_C_Score",
+        "Channel_D_Score",
+        "Net_BCD_Total",
+        "Same_Count",
+        "Friend_Count",
+        "Neutral_Count",
+        "Opposite_Count",
+        "Same_Weight",
+        "Friend_Weight",
+        "Neutral_Weight",
+        "Opposite_Weight",
+        "Same_Pct",
+        "Friend_Pct",
+        "Opposite_Pct",
+        "Harmony_Ratio",
+        "Hard_Aspect_Count",
+        "Soft_Aspect_Count",
+        "Hard_Aspect_Pct",
+        "Fast5_Yang",
+        "Fast5_Yin",
+        "Fast5_Net",
+        "Outer5_Net",
+        "Astro_Power_Raw",
+    }
+)
+
+# Columns strictly excluded from chains & discovery in differential modes (difference-of-differences)
+DIFFERENTIAL_EXCLUDED_COL_KEYS: frozenset[str] = frozenset(
+    {
+        "Spread_C_vs_B",
+        "Spread_Regime",
+    }
+)
+
 BY_INDEX: Dict[int, ColumnSpec] = {c.index: c for c in COLUMNS_94}
+BY_INDEX[NET_BCD_TOTAL_SPEC.index] = NET_BCD_TOTAL_SPEC
 BY_KEY: Dict[str, ColumnSpec] = {}
-for _c in COLUMNS_94:
+for _c in [*COLUMNS_94, *DERIVED_COLUMNS]:
     BY_KEY[_c.col_key] = _c
     BY_KEY[_c.name] = _c
     BY_KEY[_c.excel_letter] = _c
@@ -241,6 +311,7 @@ for _short, _canonical in [
     ("FINAL-2", "ELE-FINAL-2"),
     ("FINAL-3", "ELE-FINAL-3"),
     ("FINAL-4", "ELE-FINAL-4"),
+    ("NET_BCD", "Net_BCD_Total"),
 ]:
     BY_KEY[_short] = BY_KEY[_canonical]
 
@@ -285,11 +356,11 @@ KEY_GRID_COLUMNS: List[str] = [
 
 
 def resolve_column(identifier: str | int) -> ColumnSpec:
-    """Resolve any column reference (col_key, header name, Excel letter A..CP, or 1..94 index)."""
+    """Resolve any column reference (col_key, header name, Excel letter A..CP, 1..94 index, or Net_BCD_Total)."""
     if isinstance(identifier, int):
         if identifier in BY_INDEX:
             return BY_INDEX[identifier]
-        raise KeyError(f"Column index out of range (1..94): {identifier}")
+        raise KeyError(f"Column index out of range: {identifier}")
     ident = str(identifier).strip()
     if ident in BY_KEY:
         return BY_KEY[ident]
@@ -300,8 +371,8 @@ def resolve_column(identifier: str | int) -> ColumnSpec:
         return BY_INDEX[21]
     if ident_upper in BY_KEY:
         return BY_KEY[ident_upper]
-    for c in COLUMNS_94:
-        if c.col_key.upper() == ident_upper or c.name.upper() == ident_upper or c.excel_letter == ident_upper:
+    for c in (*COLUMNS_94, *DERIVED_COLUMNS):
+        if c.col_key.upper() == ident_upper or c.name.upper() == ident_upper or c.excel_letter.upper() == ident_upper:
             return c
     raise KeyError(f"Unknown column identifier: {identifier}")
 

@@ -1167,7 +1167,7 @@ def test_leak_free_pregame_winpct_diff_and_signal_gates(tmp_path: Path) -> None:
 
     assert len(COLUMNS_94) == 94
 
-    # 1. Direct unit verification of Smart NO_TRADE & MISMATCH_VETO gate rules
+    # 1. Direct unit verification of Mandatory NO_TRADE = 0 (100.0% Coverage) + Analytical Metadata Flags
     pg_strong_home = {
         "home_games": 6,
         "away_games": 6,
@@ -1177,33 +1177,40 @@ def test_leak_free_pregame_winpct_diff_and_signal_gates(tmp_path: Path) -> None:
         "away_win_pct": 16.67,
         "win_pct_diff": 66.66,
     }
-    # Upset bet on weak Away (`DOWN`) against +66.66% stronger Home -> MISMATCH_VETO
+    # Upset bet on weak Away (`DOWN`) against +66.66% stronger Home -> still ACTIONABLE (NO_TRADE=0), mismatch flagged as analytical metadata
     g_veto = evaluate_signal_gates("DOWN", is_3of3=True, confidence_pct=75.0, pregame_info=pg_strong_home)
-    assert g_veto["signal_status"] == "NO_TRADE"
-    assert g_veto["is_actionable"] is False
-    assert g_veto["is_mismatch_veto"] is True
-    assert g_veto["primary_reason"] == "MISMATCH_VETO"
+    assert g_veto["signal_status"] == "ACTIONABLE"
+    assert g_veto["is_actionable"] is True
+    assert g_veto["no_trade"] is False
+    assert g_veto["is_mismatch_veto"] is False
+    assert g_veto["is_mismatch_note"] is True
 
     # Pro-stronger bet on Home (`UP`) with 3/3 and 75% purity -> ACTIONABLE
     g_act = evaluate_signal_gates("UP", is_3of3=True, confidence_pct=75.0, pregame_info=pg_strong_home)
     assert g_act["signal_status"] == "ACTIONABLE"
     assert g_act["is_actionable"] is True
+    assert g_act["no_trade"] is False
     assert g_act["is_mismatch_veto"] is False
 
-    # Weak 2/3 consensus -> NO_TRADE (WEAK_2OF3)
+    # 2/3 consensus -> ACTIONABLE (NO_TRADE=0), analytical is_weak_2of3 metadata preserved
     g_w2 = evaluate_signal_gates("UP", is_3of3=False, confidence_pct=75.0, pregame_info=pg_strong_home)
-    assert g_w2["signal_status"] == "NO_TRADE"
+    assert g_w2["signal_status"] == "ACTIONABLE"
+    assert g_w2["is_actionable"] is True
+    assert g_w2["no_trade"] is False
     assert g_w2["is_weak_2of3"] is True
 
-    # Low purity (< 62%) -> NO_TRADE (LOW_PURITY)
+    # Purity < 62% -> ACTIONABLE (NO_TRADE=0), analytical is_low_purity metadata preserved
     g_lp = evaluate_signal_gates("UP", is_3of3=True, confidence_pct=60.0, pregame_info=pg_strong_home)
-    assert g_lp["signal_status"] == "NO_TRADE"
+    assert g_lp["signal_status"] == "ACTIONABLE"
+    assert g_lp["is_actionable"] is True
+    assert g_lp["no_trade"] is False
     assert g_lp["is_low_purity"] is True
 
-    # Early season (< 5 games played) must NEVER trigger MISMATCH_VETO
+    # Early season (< 5 games played) -> ACTIONABLE and never flags mismatch
     pg_early = {**pg_strong_home, "home_games": 4, "away_games": 6}
     g_early = evaluate_signal_gates("DOWN", is_3of3=True, confidence_pct=75.0, pregame_info=pg_early)
     assert g_early["is_actionable"] is True
+    assert g_early["no_trade"] is False
     assert g_early["is_mismatch_veto"] is False
 
     # 2. Intra-season zero-leakage & season-boundary reset check
@@ -1358,3 +1365,355 @@ def test_leak_free_pregame_winpct_diff_and_signal_gates(tmp_path: Path) -> None:
         assert "Loss_Autopsy_5Season" in wb.sheetnames
 
 
+
+
+# ---------------------------------------------------------------------------
+# 8. 5-Mode Isolation, Leading-Zero Fidelity (`0110` / `0022600462`),
+#    Symmetric `sign_range` (Zero OOS Leakage), `Spread_C_vs_B` Removal + `Net_BCD_Total`,
+#    `IDX_5_FORM` Zero Leakage, and 100% Coverage (`NO_TRADE == 0`, `Tier1+2+3 == N`)
+# ---------------------------------------------------------------------------
+def _build_differential_multi_season_rows() -> tuple[List[List[str]], List[NBAScheduledGameInput]]:
+    """Build a realistic multi-season differential dataset (24 Train games < 2026-10-01, 6 OOS settled, 3 PENDING)."""
+    teams_cycle = ["BOS", "LAL", "DEN", "NYK", "GSW", "MIA", "PHX", "CLE"]
+    games: List[NBAScheduledGameInput] = []
+
+    # 24 Train games across 2022-23 .. 2025-26 (< 2026-10-01)
+    base_dates_train = [
+        dt.date(2023, 1, 10) + dt.timedelta(days=i * 12) for i in range(12)
+    ] + [
+        dt.date(2025, 11, 1) + dt.timedelta(days=i * 4) for i in range(12)
+    ]
+    for idx, g_dt in enumerate(base_dates_train):
+        h_tri = teams_cycle[idx % len(teams_cycle)]
+        a_tri = teams_cycle[(idx + 3) % len(teams_cycle)]
+        # Make BOS & DEN strong home winners, MIA/CLE road upsets
+        home_wins = (idx % 3 != 0)
+        h_sc = 119 if home_wins else 104
+        a_sc = 106 if home_wins else 115
+        gid = f"2250{idx + 100:04d}"  # intentionally 8 digits without leading zeros to test 10-digit zfill!
+        games.append(
+            NBAScheduledGameInput(
+                game_id=gid,
+                home_tricode=h_tri,
+                away_tricode=a_tri,
+                start_time_utc=dt.datetime(g_dt.year, g_dt.month, g_dt.day, 23, 30, tzinfo=dt.timezone.utc),
+                game_date_et=g_dt,
+                game_status=3,
+                game_status_text="Final",
+                home_score=h_sc,
+                away_score=a_sc,
+            )
+        )
+
+    # 6 Blind OOS settled games in 2026-27 (>= 2026-10-01), including Back-to-Back (1 day rest) and same-night pair
+    oos_specs = [
+        ("22600451", "BOS", "NYK", dt.date(2026, 12, 18), 0, 122, 108),
+        ("22600452", "NYK", "LAL", dt.date(2026, 12, 19), 1, 103, 114),  # NYK on B2B (1 day rest)!
+        ("22600453", "DEN", "PHX", dt.date(2026, 12, 22), 2, 118, 110),
+        ("22600454", "GSW", "MIA", dt.date(2026, 12, 26), 2, 115, 109),
+        ("22600460", "BOS", "CLE", dt.date(2026, 12, 28), 0, 124, 107),  # same-night game 1 on 12-28
+        ("22600461", "CLE", "DEN", dt.date(2026, 12, 28), 2, 101, 116),  # same-night game 2 on 12-28
+    ]
+    for gid, h_tri, a_tri, g_dt, hr_off, h_sc, a_sc in oos_specs:
+        games.append(
+            NBAScheduledGameInput(
+                game_id=gid,
+                home_tricode=h_tri,
+                away_tricode=a_tri,
+                start_time_utc=dt.datetime(g_dt.year, g_dt.month, g_dt.day, 23, 0, tzinfo=dt.timezone.utc)
+                + dt.timedelta(hours=hr_off),
+                game_date_et=g_dt,
+                game_status=3,
+                game_status_text="Final",
+                home_score=h_sc,
+                away_score=a_sc,
+            )
+        )
+
+    # 3 Upcoming PENDING games on 2026-12-29 (tonight) in shuffled order to verify tip-off sorting
+    pending_specs = [
+        ("22600464", "LAL", "GSW", dt.date(2026, 12, 29), dt.datetime(2026, 12, 30, 3, 0, tzinfo=dt.timezone.utc)),
+        ("22600462", "BOS", "MIA", dt.date(2026, 12, 29), dt.datetime(2026, 12, 30, 0, 30, tzinfo=dt.timezone.utc)),
+        ("22600463", "DEN", "NYK", dt.date(2026, 12, 29), dt.datetime(2026, 12, 30, 1, 30, tzinfo=dt.timezone.utc)),
+    ]
+    for gid, h_tri, a_tri, g_dt, tip_utc in pending_specs:
+        games.append(
+            NBAScheduledGameInput(
+                game_id=gid,
+                home_tricode=h_tri,
+                away_tricode=a_tri,
+                start_time_utc=tip_utc,
+                game_date_et=g_dt,
+                game_status=1,
+                game_status_text="Scheduled",
+            )
+        )
+
+    rows_94, meta_list = build_94col_dataset_for_games(games, mode="FULL_NAME")
+    extra_19_headers = [
+        "GAME_ID", "AWAY_TRICODE", "HOME_TRICODE", "MATCHUP",
+        "ARENA_NAME", "ARENA_CITY", "ARENA_STATE", "ARENA_TZ",
+        "ARENA_LAT", "ARENA_LON", "IS_NEUTRAL", "START_TIME_UTC",
+        "START_TIME_LOCAL", "START_TIME_ET", "DEG1", "DEG2", "DEG3",
+        "ASC_DEG", "MC_DEG",
+    ]
+    rows_113: List[List[str]] = [list(rows_94[0]) + extra_19_headers]
+
+    # Inject signed positive/negative/zero differential values around 0 into differential columns!
+    signed_diff_offsets = [-9.5, -3.2, 0.0, 2.8, 8.75, -6.4, 4.1, 11.2]
+    for idx, (r94, m) in enumerate(zip(rows_94[1:], meta_list)):
+        rc = list(r94)
+        sv = signed_diff_offsets[idx % len(signed_diff_offsets)]
+        # Make positive differential correlate with UP and negative correlate with DOWN
+        if rc[92] == "UP" and sv < 0:
+            sv = abs(sv)
+        elif rc[92] == "DOWN" and sv > 0:
+            sv = -abs(sv)
+
+        rc[18] = "110" if idx % 2 == 0 else "0011"  # '110' must normalize to '0110'!
+        rc[28] = f"{sv:.2f}"          # col 29: Fire_Score
+        rc[39] = f"{sv * 0.8:.2f}"    # col 40: Yang_Polarity
+        rc[41] = f"{sv * 1.1:.2f}"    # col 42: Net_Polarity
+        rc[43] = f"{sv * 1.5:.2f}"    # col 44: Channel_B_Score
+        rc[45] = f"{sv * 1.2:.2f}"    # col 46: Channel_C_Score
+        rc[47] = f"{sv * 0.5:.2f}"    # col 48: Channel_D_Score
+        rc[50] = f"{sv * 0.3:.2f}"    # col 51: Spread_C_vs_B (must be EXCLUDED in differential modes!)
+        rc[62] = f"{sv * 0.9:.2f}"    # col 63: Harmony_Ratio
+        rc[71] = f"{sv * 0.7:.2f}"    # col 72: Fast5_Net
+        rc[74] = f"{sv * 0.6:.2f}"    # col 75: Outer5_Net
+        rc[84] = f"{sv * 2.2:.2f}"    # col 85: Astro_Power_Raw
+
+        extra_vals = [
+            str(m["game_id"]),  # e.g. '22600462' -> must become 10-digit '0022600462'
+            str(m["away_tricode"]),
+            str(m["home_tricode"]),
+            str(m["matchup"]),
+            str(m["arena_name"]),
+            str(m["arena_city"]),
+            str(m["arena_state"]),
+            str(m["arena_tz"]),
+            str(m["arena_lat"]),
+            str(m["arena_lon"]),
+            "FALSE",
+            str(m["start_time_utc"]),
+            str(m["start_time_local"]),
+            str(m["start_time_et"]),
+            str(m["deg1"]),
+            str(m["deg2"]),
+            str(m["deg3"]),
+            str(m["asc_deg"]),
+            str(m["mc_deg"]),
+        ]
+        rows_113.append(rc + extra_vals)
+    return rows_113, games
+
+
+def test_5mode_isolation_leading_zeros_sign_range_idx5_and_100pct_3tier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    from backend.asset_config import DATASET_MODE_SPECS, DATASET_MODES, DEFAULT_DATASET_MODE
+    from backend.nba_autopsy_gates import DIFFERENTIAL_TEAM_PLAYER_COLS
+    from backend.schema import DIFFERENTIAL_EXCLUDED_COL_KEYS, NET_BCD_TOTAL_SPEC, resolve_column
+
+    assert DEFAULT_DATASET_MODE == "PLAYER_J1"
+    assert DATASET_MODES == ("PLAYER_J1", "SCENARIO_C", "SCENARIO_B", "FULL_NAME", "TRICODE")
+
+    rows_113_diff, _ = _build_differential_multi_season_rows()
+    # Create a 94-col fallback sheet for SCENARIO_B to verify primary 113-col -> fallback 94-col resolution + metadata enrichment!
+    rows_94_fallback = [r[:94] for r in rows_113_diff]
+
+    mock_sheet_tabs: Dict[str, List[List[str]]] = {
+        "NBA_113COL_UPLOADER_PLAYER_J1": rows_113_diff,
+        "NBA_113COL_UPLOADER_SCENARIO_C": rows_113_diff,
+        # Intentionally omit NBA_113COL_UPLOADER_SCENARIO_B so fallback NBA_94COL_SCENARIO_B is exercised!
+        "NBA_94COL_SCENARIO_B": rows_94_fallback,
+        "NBA_113COL_UPLOADER_FULLNAME": rows_113_diff,
+        "NBA_113COL_UPLOADER_TRICODE": rows_113_diff,
+    }
+
+    def _mock_readonly_fetch(
+        spreadsheet_url_or_id: str, sheet_tab: str, gid=None, timeout_sec: float = 90.0
+    ):
+        if sheet_tab not in mock_sheet_tabs:
+            raise RuntimeError(f"Tab {sheet_tab} not found")
+        return copy.deepcopy(mock_sheet_tabs[sheet_tab]), "service_account_readonly"
+
+    monkeypatch.setattr("backend.main.fetch_google_sheet_readonly", _mock_readonly_fetch)
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+
+    app = create_app(data_dir=tmp_path)
+    storage: StorageManager = app.state.storage
+    smart: SmartNarrowingEngine = app.state.smart_engine
+
+    # 1. Verify 5 isolated Parquet paths and 5 isolated formula JSON files on /app/data
+    pq_paths = {m: storage.parquet_path(DATASET_MODE_SPECS[m]["profile_id"]) for m in DATASET_MODES}
+    chain_files = {m: storage.mode_chains_file(m) for m in DATASET_MODES}
+    assert len(set(pq_paths.values())) == 5
+    assert len(set(chain_files.values())) == 5
+    for m in DATASET_MODES:
+        assert chain_files[m].exists(), f"Missing isolated chain file for {m}"
+
+    with TestClient(app) as client:
+        # Save spreadsheet URL and trigger unified 5-tab sync (`POST /api/sheets/sync-all`)
+        client.post(
+            "/api/sheets/config",
+            json={"spreadsheet_url": "https://docs.google.com/spreadsheets/d/1Prod5ModesTestSheet/edit"},
+        )
+        sync_all = client.post("/api/sheets/sync-all", json={"reconcile_nba_cdn": False}).json()
+        assert sync_all["ok"] is True
+        assert set(sync_all["synced_modes"]) == set(DATASET_MODES)
+        assert sync_all["per_mode_summaries"]["SCENARIO_B"]["used_tab"] == "NBA_94COL_SCENARIO_B"
+
+        # 2. Verify leading-zero preservation for 4-digit GEO-FIG ('0110') & 10-digit GAME_ID ('0022600462') across ALL 5 modes (including 94-col fallback SCENARIO_B!)
+        for m in DATASET_MODES:
+            tbl = pq.read_table(pq_paths[m])
+            gids = tbl["game_id"].to_pylist()
+            geos = tbl["s19"].to_pylist()
+            assert "0022600462" in gids, f"10-digit leading zero GAME_ID lost in {m}: {gids[-3:]}"
+            assert all(len(g) == 10 and g.startswith("00") for g in gids)
+            assert geos[0] == "0110", f"4-digit leading zero GEO-FIG lost in {m}: {geos[0]}"
+
+        # 3. Verify complete formula isolation across all 5 modes
+        client.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "PLAYER_J1",
+                "chain_id": "player_j1_discovery_1",
+                "min_samples": 3,
+                "steps": [
+                    {"col_key": "Net_BCD_Total", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                    {"col_key": "Channel_C_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                ],
+            },
+        )
+        sc_chains = client.get("/api/priority-chains?timeframe=SCENARIO_C").json()
+        sc_d1 = next(c for c in sc_chains["chains"] if c["id"] == "scenario_c_discovery_1")
+        assert [s["col_key"] for s in sc_d1["steps"]] != ["Net_BCD_Total", "Channel_C_Score"]
+
+        # 4. Verify Symmetric `sign_range` Binning (<0 and >0 NEVER share a bin), `Net_BCD_Total`,
+        #    `Spread_C_vs_B` exclusion, and Train-only (< 2026-10-01) quantile lock!
+        idx_pj1 = smart._get_indexed("nba_player_j1", pq_paths["PLAYER_J1"], timeframe="PLAYER_J1")
+        assert idx_pj1.is_differential is True
+
+        # Verify Net_BCD_Total == Channel_B_Score + Channel_C_Score + Channel_D_Score
+        for pos in range(idx_pj1.total_daily):
+            b_v = idx_pj1.num_by_col[44][pos] or 0.0
+            c_v = idx_pj1.num_by_col[46][pos] or 0.0
+            d_v = idx_pj1.num_by_col[48][pos] or 0.0
+            assert pytest.approx(idx_pj1.num_by_col[NET_BCD_TOTAL_SPEC.index][pos], abs=1e-4) == (b_v + c_v + d_v)
+
+        # Verify negative (<0), zero (==0), and positive (>0) rows NEVER share a `sign_range` bitmask
+        col_b_spec = resolve_column("Channel_B_Score")
+        neg_positions = [p for p in idx_pj1.settled_positions if (idx_pj1.num_by_col[44][p] or 0.0) < -1e-6]
+        pos_positions = [p for p in idx_pj1.settled_positions if (idx_pj1.num_by_col[44][p] or 0.0) > 1e-6]
+        zero_positions = [p for p in idx_pj1.settled_positions if abs(idx_pj1.num_by_col[44][p] or 0.0) <= 1e-9]
+        assert neg_positions and pos_positions and zero_positions
+
+        for tol_test in (0.0, 0.33, 50.0):  # Even huge tolerance ±50.0 must NEVER cross 0!
+            m_neg, _, b_neg = smart._step_match_mask_for_day(idx_pj1, col_b_spec, neg_positions[0], "sign_range", tol_test)
+            m_pos, _, b_pos = smart._step_match_mask_for_day(idx_pj1, col_b_spec, pos_positions[0], "sign_range", tol_test)
+            m_zero, _, _ = smart._step_match_mask_for_day(idx_pj1, col_b_spec, zero_positions[0], "sign_range", tol_test)
+            assert (m_neg & m_pos) == 0, f"Negative and positive shared a bin at tol={tol_test}!"
+            assert (m_neg & m_zero) == 0, f"Negative and zero shared a bin at tol={tol_test}!"
+            assert (m_pos & m_zero) == 0, f"Positive and zero shared a bin at tol={tol_test}!"
+            if b_neg is not None:
+                assert b_neg[1] < 0.0
+            if b_pos is not None:
+                assert b_pos[0] > 0.0
+
+        # Verify Spread_C_vs_B and Spread_Regime are excluded in differential modes
+        col_defs_pj1 = smart.get_column_default_tolerances("nba_player_j1", pq_paths["PLAYER_J1"], timeframe="PLAYER_J1")
+        for excl_key in DIFFERENTIAL_EXCLUDED_COL_KEYS:
+            assert col_defs_pj1[excl_key]["eligible"] is False
+        assert col_defs_pj1["Net_BCD_Total"]["eligible"] is True
+        assert col_defs_pj1["Net_BCD_Total"]["mode"] == "sign_range"
+
+        # Verify Train-only (< 2026-10-01) quantile & IDX_5_FORM lock: mutating OOS (>= 2026-10-01) values by 10,000x
+        # MUST NOT alter sign_quantiles or Train IDX_5_FORM / Tier thresholds!
+        q_before = copy.deepcopy(idx_pj1.sign_quantiles[44])
+        wf_before = client.get("/api/nba/walkforward-dashboard?dataset_mode=PLAYER_J1&decision_engine_mode=HYBRID_ASTRO_FORM").json()
+
+        mutated_rows = copy.deepcopy(rows_113_diff)
+        for r_i in range(1, len(mutated_rows)):
+            # Column 21 (index 20) is ISO date
+            if mutated_rows[r_i][20] >= "2026-10-01":
+                mutated_rows[r_i][43] = "9999.99"  # Extreme OOS Channel_B_Score mutation
+        pq_mut = tmp_path / "mutated_oos_check.parquet"
+        rows_to_parquet(mutated_rows, pq_mut, dataset_mode="PLAYER_J1")
+        idx_mut = smart._get_indexed("mut_check", pq_mut, timeframe="PLAYER_J1")
+        assert idx_mut.sign_quantiles[44] == q_before, "OOS rows leaked into Train-locked sign_quantiles!"
+
+        # 5. Verify Out-of-Sample Discovery & Lock (`POST /api/optimizer/discover-lock`)
+        disc_res = client.post(
+            "/api/optimizer/discover-lock",
+            json={"mode": "PLAYER_J1", "min_samples": 3, "max_steps": 5},
+        ).json()
+        assert disc_res["ok"] is True
+        assert disc_res["selection_bias"] == 0
+        pj1_locked = disc_res["results_by_mode"]["PLAYER_J1"]["locked_slots"]
+        for slot_name, slot_info in pj1_locked.items():
+            step_cols = [s["col_key"] for s in slot_info["steps"]]
+            assert "Spread_C_vs_B" not in step_cols
+            assert "Spread_Regime" not in step_cols
+            early_diff = [c for c in step_cols[:3] if c in DIFFERENTIAL_TEAM_PLAYER_COLS]
+            assert len(early_diff) >= 2, f"Expected >=2 differential cols in steps[:3] of {slot_name}, got {step_cols}"
+
+        # 6. Verify IDX_5_FORM Zero Same-Night Leakage & B2B Detection + 100% Coverage (`NO_TRADE == 0`, `Tier1+2+3 == N`)
+        coordinator = app.state.decision_coordinator
+        bundle = coordinator._evaluate_full_dataset(
+            storage=storage,
+            smart_engine=smart,
+            mode="PLAYER_J1",
+            profile_id="nba_player_j1",
+            parquet_path=pq_paths["PLAYER_J1"],
+        )
+        ds_b = bundle["idx_ds"]
+        # Same-night games on 2026-12-28: `0022600460` (BOS vs CLE, CLE loses) and `0022600461` (DEN @ CLE):
+        # CLE's earlier game on 2026-12-28 MUST NOT leak into CLE's second game on 2026-12-28 or mark it as B2B!
+        pos_460 = ds_b.game_id_to_pos["0022600460"]
+        pos_461 = ds_b.game_id_to_pos["0022600461"]
+        f_460 = bundle["per_game_form_meta"][pos_460]
+        f_461 = bundle["per_game_form_meta"][pos_461]
+        assert f_460["away_pyth_pct"] == f_461["home_pyth_pct"], "Same-night game leaked into IDX_5_FORM Pythagorean!"
+        assert f_461["home_is_b2b"] is False
+
+        # B2B check: NYK played on 2026-12-18 (`0022600451`) and again on 2026-12-19 (`0022600452` = 1 day rest -> B2B!)
+        pos_452 = ds_b.game_id_to_pos["0022600452"]
+        f_452 = bundle["per_game_form_meta"][pos_452]
+        assert f_452["home_rest_days"] == 1
+        assert f_452["home_is_b2b"] is True
+
+        # Check all 3 Decision Engine Modes (`HYBRID_ASTRO_FORM`, `PURE_ASTRO_94`, `CONTROL_FORM_ONLY`)
+        for eng_mode in ("HYBRID_ASTRO_FORM", "PURE_ASTRO_94", "CONTROL_FORM_ONLY"):
+            sw = client.post("/api/decision-engine", json={"decision_engine_mode": eng_mode}).json()
+            assert sw["ok"] is True and sw["decision_engine_mode"] == eng_mode
+
+            dash = client.get(f"/api/nba/walkforward-dashboard?dataset_mode=PLAYER_J1&decision_engine_mode={eng_mode}").json()
+            assert dash["ok"] is True and dash["has_data"] is True
+            assert dash["no_trade_count"] == 0
+            assert dash["coverage_pct"] == 100.0
+            assert len(dash["windows"]) == 5
+
+            for w in dash["windows"]:
+                assert w["no_trade_count"] == 0
+                assert w["n_predicted"] == w["n_settled"]
+                t1_n = w["tiers"]["TIER_1"]["total"]
+                t2_n = w["tiers"]["TIER_2"]["total"]
+                t3_n = w["tiers"]["TIER_3"]["total"]
+                assert t1_n + t2_n + t3_n == w["n_settled"]
+                assert w["home_up"]["predicted"] + w["away_down"]["predicted"] == w["n_settled"]
+                if w["window_key"] == "train_2022_26":
+                    assert w["tiers"]["TIER_1"]["share_pct"] >= 20.0
+                    assert w["tiers"]["TIER_2"]["share_pct"] >= 20.0
+                    assert w["tiers"]["TIER_3"]["share_pct"] >= 20.0
+
+            # Verify Upcoming PENDING Decision Desk (sorted by tip-off UTC: 0022600462 -> 0022600463 -> 0022600464)
+            p_games = dash["pending_games"]
+            assert [g["game_id"] for g in p_games] == ["0022600462", "0022600463", "0022600464"]
+            for pg in p_games:
+                assert pg["no_trade"] is False
+                assert pg["predicted_dir"] in ("UP", "DOWN")
+                assert pg["tier_key"] in ("TIER_1", "TIER_2", "TIER_3")
+                assert 1 <= pg["fair_cents"] <= 99
+                assert pg["fair_up_cents"] + pg["fair_down_cents"] == 100

@@ -6,7 +6,11 @@ import {
   ColumnDefaultTolerance,
   ColumnSchemaItem,
   DatasetAudit,
+  DatasetMode,
   DatasetProfile,
+  DecisionEngineMode,
+  DecisionEngineSpecItem,
+  DiscoverLockResponse,
   EnsembleLeaderboardResponse,
   FormulaConsensusPayload,
   GematriaMode,
@@ -21,6 +25,7 @@ import {
   SheetsConfig,
   SheetsSyncResponse,
   SignalGatesConfig,
+  WalkForwardDashboardResponse,
   WeeklyScheduleResponse,
 } from './types';
 
@@ -64,8 +69,11 @@ export const api = {
   getSchema(): Promise<{
     ok: boolean;
     columns_count: number;
+    derived_columns_count?: number;
+    train_cutoff_date?: string;
     groups?: Array<{ id: number; title: string }>;
     columns: ColumnSchemaItem[];
+    derived_columns?: ColumnSchemaItem[];
   }> {
     return requestJson('/api/schema');
   },
@@ -73,6 +81,7 @@ export const api = {
   getProfiles(timeframe?: GematriaMode): Promise<{
     ok: boolean;
     active_profile_id: string;
+    decision_engine_mode?: DecisionEngineMode;
     sheets_config?: SheetsConfig;
     profiles: DatasetProfile[];
     active_audit: DatasetAudit | null;
@@ -93,6 +102,7 @@ export const api = {
   activateProfile(profile_id: string): Promise<{
     ok: boolean;
     active_profile_id: string;
+    decision_engine_mode?: DecisionEngineMode;
     profiles: DatasetProfile[];
     active_audit: DatasetAudit | null;
   }> {
@@ -142,6 +152,9 @@ export const api = {
 
   saveSheetsConfig(payload: {
     spreadsheet_url: string;
+    player_j1_tab?: string;
+    scenario_c_tab?: string;
+    scenario_b_tab?: string;
     fullname_tab?: string;
     tricode_tab?: string;
     sync_now?: boolean;
@@ -164,8 +177,13 @@ export const api = {
 
   syncSheets(payload?: {
     spreadsheet_url?: string;
+    player_j1_tab?: string;
+    scenario_c_tab?: string;
+    scenario_b_tab?: string;
     fullname_tab?: string;
     tricode_tab?: string;
+    modes?: DatasetMode[];
+    reconcile_nba_cdn?: boolean;
   }): Promise<SheetsSyncResponse> {
     return requestJson('/api/sheets/sync', {
       method: 'POST',
@@ -173,12 +191,73 @@ export const api = {
     });
   },
 
+  syncAllSheetsAndNbaCdn(payload?: {
+    spreadsheet_url?: string;
+    reconcile_nba_cdn?: boolean;
+  }): Promise<SheetsSyncResponse> {
+    return requestJson('/api/sheets/sync-all', {
+      method: 'POST',
+      body: JSON.stringify(payload || { reconcile_nba_cdn: true }),
+    });
+  },
+
+  getDecisionEngine(): Promise<{
+    ok: boolean;
+    decision_engine_mode: DecisionEngineMode;
+    spec: DecisionEngineSpecItem;
+    available_modes: DecisionEngineSpecItem[];
+  }> {
+    return requestJson('/api/decision-engine');
+  },
+
+  setDecisionEngine(decision_engine_mode: DecisionEngineMode): Promise<{
+    ok: boolean;
+    decision_engine_mode: DecisionEngineMode;
+    updated_at: string;
+    spec: DecisionEngineSpecItem;
+    available_modes: DecisionEngineSpecItem[];
+  }> {
+    return requestJson('/api/decision-engine', {
+      method: 'POST',
+      body: JSON.stringify({ decision_engine_mode }),
+    });
+  },
+
+  getWalkForwardDashboard(params?: {
+    timeframe?: DatasetMode;
+    dataset_mode?: DatasetMode;
+    profile_id?: string;
+    decision_engine_mode?: DecisionEngineMode;
+    pending_date?: string;
+    pending_limit?: number;
+  }): Promise<WalkForwardDashboardResponse> {
+    const qs = new URLSearchParams();
+    if (params?.timeframe) qs.set('timeframe', params.timeframe);
+    if (params?.dataset_mode) qs.set('dataset_mode', params.dataset_mode);
+    if (params?.profile_id) qs.set('profile_id', params.profile_id);
+    if (params?.decision_engine_mode) qs.set('decision_engine_mode', params.decision_engine_mode);
+    if (params?.pending_date) qs.set('pending_date', params.pending_date);
+    if (params?.pending_limit !== undefined) qs.set('pending_limit', String(params.pending_limit));
+    const qStr = qs.toString();
+    return requestJson(`/api/nba/walkforward-dashboard${qStr ? `?${qStr}` : ''}`);
+  },
+
+  discoverAndLockChains(payload?: {
+    mode?: DatasetMode | 'ALL';
+    min_samples?: number;
+    max_steps?: number;
+  }): Promise<DiscoverLockResponse> {
+    return requestJson('/api/optimizer/discover-lock', {
+      method: 'POST',
+      body: JSON.stringify(payload || { mode: 'ALL', min_samples: 5, max_steps: 6 }),
+    });
+  },
+
   syncDataset(profile_id: string): Promise<{
     ok: boolean;
     message: string;
     audit: DatasetAudit;
-    fullname_audit?: DatasetAudit | null;
-    tricode_audit?: DatasetAudit | null;
+    per_mode_audits?: Partial<Record<DatasetMode, DatasetAudit>>;
     sheets_config?: SheetsConfig;
     profile: DatasetProfile;
   }> {
@@ -262,7 +341,7 @@ export const api = {
     const a = document.createElement('a');
     a.href = url;
     const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    a.download = `nba_gematria_comparison_report_${todayStr}.xlsx`;
+    a.download = `nba_5mode_analytics_report_${todayStr}.xlsx`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -270,7 +349,7 @@ export const api = {
   },
 
   getPriorityChains(
-    timeframe: GematriaMode = 'FULL_NAME',
+    timeframe: GematriaMode = 'PLAYER_J1',
     profile_id?: string
   ): Promise<{
     ok: boolean;
@@ -318,7 +397,7 @@ export const api = {
     profile_id?: string;
   }): Promise<FormulaConsensusPayload> {
     const params = new URLSearchParams();
-    params.set('timeframe', payload.timeframe || 'FULL_NAME');
+    params.set('timeframe', payload.timeframe || 'PLAYER_J1');
     if (payload.target_date) params.set('target_date', payload.target_date);
     if (payload.target_game_id) params.set('target_game_id', payload.target_game_id);
     if (payload.profile_id) params.set('profile_id', payload.profile_id);
@@ -333,7 +412,7 @@ export const api = {
     include_self?: boolean;
   }): Promise<EnsembleLeaderboardResponse> {
     const params = new URLSearchParams();
-    params.set('timeframe', payload.timeframe || 'FULL_NAME');
+    params.set('timeframe', payload.timeframe || 'PLAYER_J1');
     if (payload.profile_id) params.set('profile_id', payload.profile_id);
     if (payload.target_date) params.set('target_date', payload.target_date);
     if (payload.target_game_id) params.set('target_game_id', payload.target_game_id);

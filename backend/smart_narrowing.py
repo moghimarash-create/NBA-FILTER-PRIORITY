@@ -26,19 +26,41 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import duckdb
 
-from .asset_config import PRICE_DECIMALS, normalize_gematria_mode
+from .asset_config import (
+    DATASET_MODE_SPECS,
+    DATASET_MODES,
+    DEFAULT_DATASET_MODE,
+    PRICE_DECIMALS,
+    TRAIN_CUTOFF_DATE,
+    DatasetMode,
+    is_differential_mode,
+    normalize_dataset_mode,
+    normalize_gematria_mode,
+)
 from .nba_autopsy_gates import (
     ARENA_POLARITY_REQUIRED_COLS,
+    DIFFERENTIAL_TEAM_PLAYER_COLS,
     TEAM_MATCHUP_REQUIRED_COLS,
     compute_intra_season_pregame_records,
     evaluate_signal_gates,
     normalize_signal_gates_config,
 )
-from .schema import BY_INDEX, COLUMNS_94, CORE_3X3_COLUMNS, KEY_GRID_COLUMNS, ColumnSpec, resolve_column
+from .schema import (
+    BY_INDEX,
+    COLUMNS_94,
+    CORE_3X3_COLUMNS,
+    DERIVED_COLUMNS,
+    DIFFERENTIAL_EXCLUDED_COL_KEYS,
+    DIFFERENTIAL_SIGNED_COL_KEYS,
+    KEY_GRID_COLUMNS,
+    NET_BCD_TOTAL_SPEC,
+    ColumnSpec,
+    resolve_column,
+)
 
 # Predictive column indices eligible for Walk-Forward Priority Optimization in Single-Game NBA Funnel:
 # Excludes raw dates, row IDs, blank separators (D, I, N), Is_Same_Weekday, and Group 7 outcome/score columns (88..94).
-# Both DAY (1) and Weekday (22) are active predictive game-day columns in BOTH FULL_NAME and TRICODE modes!
+# Column 95 (`Net_BCD_Total`) is an active first-class derived predictor in differential modes!
 NON_PREDICTIVE_INDICES = {2, 3, 4, 9, 14, 20, 21, 23} | set(range(88, 95))
 
 PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
@@ -51,7 +73,173 @@ PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
     "SUNDAY": "یکشنبه (Sun)",
 }
 
-PRIORITY_CHAINS_SCHEMA_VERSION = 7
+PRIORITY_CHAINS_SCHEMA_VERSION = 8
+
+
+def classify_sign_bin_5(val: Optional[float], q50: float) -> str:
+    """
+    Symmetric zero-centered 5-bin partition (`sign_range`) using Train-locked `q50` on `|x| > 0`:
+      - `STRONG_NEG`: `x < -q50`
+      - `MILD_NEG`:   `-q50 <= x < 0`
+      - `ZERO`:       `x == 0`
+      - `MILD_POS`:   `0 < x <= +q50`
+      - `STRONG_POS`: `x > +q50`
+    Strictly guarantees negative (`< 0`, Away) and positive (`> 0`, Home) values NEVER share a bin.
+    """
+    if val is None:
+        return ""
+    if abs(val) <= 1e-9:
+        return "ZERO"
+    if val < 0.0:
+        return "STRONG_NEG" if val < (-q50 - 1e-9) else "MILD_NEG"
+    return "STRONG_POS" if val > (q50 + 1e-9) else "MILD_POS"
+
+
+def classify_sign_bin_7(val: Optional[float], q33: float, q67: float) -> str:
+    """
+    Symmetric zero-centered 7-bin partition (`sign_range` `q33/q67`) locked strictly on Train `< 2026-10-01`:
+    Negative (`< 0`), zero (`== 0`), and positive (`> 0`) values NEVER share a bin.
+    """
+    if val is None:
+        return ""
+    if abs(val) <= 1e-9:
+        return "ZERO"
+    if val < 0.0:
+        if val < (-q67 - 1e-9):
+            return "STRONG_NEG"
+        if val < (-q33 - 1e-9):
+            return "MOD_NEG"
+        return "MILD_NEG"
+    if val > (q67 + 1e-9):
+        return "STRONG_POS"
+    if val > (q33 + 1e-9):
+        return "MOD_POS"
+    return "MILD_POS"
+
+
+def _build_differential_default_chains(mode: DatasetMode) -> List[Dict[str, Any]]:
+    """
+    Build locked default Base 1..5 Priority Chains for differential modes (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`):
+    - Zero `Spread_C_vs_B` and zero `Spread_Regime` (replaced by `Net_BCD_Total` + `BCD_Phase`).
+    - Symmetric sign-preserving `sign_range` on all signed differential features.
+    """
+    spec = DATASET_MODE_SPECS[mode]
+    slug_dash = spec["slug"].replace("_", "-")
+    badge_tag = mode.replace("_", "")
+    return [
+        {
+            "id": spec["base1_id"],
+            "timeframe": mode,
+            "gematria_mode": mode,
+            "locked_builtin": True,
+            "is_base1_slot": True,
+            "is_discovery_slot": False,
+            "is_empty": False,
+            "slot_type": "builtin",
+            "name": f"فرمول پایه ۱ · تفاضل متقارن {mode} (Net_BCD_Total ← BCD_Phase ← Polarity_Lock ← Channel_B ← Channel_C ← Ruler_Sync)",
+            "method_badge": f"NBA-{badge_tag}-BASE1",
+            "order_mode": "priority",
+            "min_samples": 5,
+            "max_cap": None,
+            "steps": [
+                {"col_key": "Net_BCD_Total", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Channel_B_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Channel_C_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            ],
+        },
+        {
+            "id": f"nba-{slug_dash}-base-2",
+            "timeframe": mode,
+            "gematria_mode": mode,
+            "locked_builtin": True,
+            "is_discovery_slot": False,
+            "is_empty": False,
+            "slot_type": "builtin",
+            "name": "فرمول پایه ۲ · تفاضل قطبیت و هارمونی متقارن (Net_Polarity ← Harmony_Ratio ← Astro_Power_Raw ← DAY ← Friend_Weight)",
+            "method_badge": f"NBA-{badge_tag}-HARMONY",
+            "order_mode": "priority",
+            "min_samples": 5,
+            "max_cap": None,
+            "steps": [
+                {"col_key": "Net_Polarity", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Harmony_Ratio", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Astro_Power_Raw", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Friend_Weight", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Same_Weight", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+            ],
+        },
+        {
+            "id": f"nba-{slug_dash}-base-3",
+            "timeframe": mode,
+            "gematria_mode": mode,
+            "locked_builtin": True,
+            "is_discovery_slot": False,
+            "is_empty": False,
+            "slot_type": "builtin",
+            "name": "فرمول پایه ۳ · کانال‌های سه‌گانه B/C/D و زوایا (Channel_D_Score ← Net_BCD_Total ← Hard_Aspect_Pct ← Fast5_Net ← Outer5_Net)",
+            "method_badge": f"NBA-{badge_tag}-BCD3",
+            "order_mode": "priority",
+            "min_samples": 5,
+            "max_cap": None,
+            "steps": [
+                {"col_key": "Channel_D_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Net_BCD_Total", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Hard_Aspect_Pct", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Fast5_Net", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Outer5_Net", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Interaction_Regime", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            ],
+        },
+        {
+            "id": f"nba-{slug_dash}-base-4",
+            "timeframe": mode,
+            "gematria_mode": mode,
+            "locked_builtin": True,
+            "is_discovery_slot": False,
+            "is_empty": False,
+            "slot_type": "builtin",
+            "name": "فرمول پایه ۴ · عناصر تفاضلی و شکل رمل (Fire_Score ← Air_Score ← GEO-FIG ← Water_Score ← Earth_Score)",
+            "method_badge": f"NBA-{badge_tag}-ELEM",
+            "order_mode": "priority",
+            "min_samples": 5,
+            "max_cap": None,
+            "steps": [
+                {"col_key": "Fire_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Air_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Water_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Earth_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            ],
+        },
+        {
+            "id": f"nba-{slug_dash}-base-5",
+            "timeframe": mode,
+            "gematria_mode": mode,
+            "locked_builtin": True,
+            "is_discovery_slot": False,
+            "is_empty": False,
+            "slot_type": "builtin",
+            "name": "فرمول پایه ۵ · فاز BCD و قدرت نجومی تفاضلی (DAY ← BCD_Phase ← Net_BCD_Total ← Polarity_Lock ← Astro_Power_Raw)",
+            "method_badge": f"NBA-{badge_tag}-ASTRO",
+            "order_mode": "priority",
+            "min_samples": 5,
+            "max_cap": None,
+            "steps": [
+                {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Net_BCD_Total", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Astro_Power_Raw", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Fast_Outer_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
+            ],
+        },
+    ]
+
 
 # Locked Built-in Single-Game Priority Chains for FULL_NAME Gematria Mode (min_samples = 5)
 DEFAULT_FULLNAME_PRIORITY_CHAINS: List[Dict[str, Any]] = [
@@ -178,7 +366,7 @@ DEFAULT_FULLNAME_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     },
 ]
 
-# Locked Built-in Single-Game Priority Chains for TRICODE Gematria Mode (min_samples = 5, identical Single-Game Funnel architecture)
+# Locked Built-in Single-Game Priority Chains for TRICODE Gematria Mode (min_samples = 5)
 DEFAULT_TRICODE_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     {
         "id": "nba-tricode-base-1",
@@ -258,103 +446,88 @@ DEFAULT_TRICODE_PRIORITY_CHAINS: List[Dict[str, Any]] = [
     },
 ]
 
+DEFAULT_PLAYER_J1_PRIORITY_CHAINS: List[Dict[str, Any]] = _build_differential_default_chains("PLAYER_J1")
+DEFAULT_SCENARIO_C_PRIORITY_CHAINS: List[Dict[str, Any]] = _build_differential_default_chains("SCENARIO_C")
+DEFAULT_SCENARIO_B_PRIORITY_CHAINS: List[Dict[str, Any]] = _build_differential_default_chains("SCENARIO_B")
+
+DEFAULT_PRIORITY_CHAINS_BY_MODE: Dict[DatasetMode, List[Dict[str, Any]]] = {
+    "PLAYER_J1": DEFAULT_PLAYER_J1_PRIORITY_CHAINS,
+    "SCENARIO_C": DEFAULT_SCENARIO_C_PRIORITY_CHAINS,
+    "SCENARIO_B": DEFAULT_SCENARIO_B_PRIORITY_CHAINS,
+    "FULL_NAME": DEFAULT_FULLNAME_PRIORITY_CHAINS,
+    "TRICODE": DEFAULT_TRICODE_PRIORITY_CHAINS,
+}
+
 # Backward-compatible module aliases
 DEFAULT_PRIORITY_CHAINS = DEFAULT_FULLNAME_PRIORITY_CHAINS
 DEFAULT_WEEKLY_PRIORITY_CHAINS = DEFAULT_TRICODE_PRIORITY_CHAINS
 
 BUILTIN_FULLNAME_CHAIN_IDS: Tuple[str, ...] = tuple(c["id"] for c in DEFAULT_FULLNAME_PRIORITY_CHAINS)
 BUILTIN_TRICODE_CHAIN_IDS: Tuple[str, ...] = tuple(c["id"] for c in DEFAULT_TRICODE_PRIORITY_CHAINS)
-ALL_BUILTIN_CHAIN_IDS: set[str] = set(BUILTIN_FULLNAME_CHAIN_IDS) | set(BUILTIN_TRICODE_CHAIN_IDS)
+ALL_BUILTIN_CHAIN_IDS: set[str] = {
+    c["id"]
+    for ch_list in DEFAULT_PRIORITY_CHAINS_BY_MODE.values()
+    for c in ch_list
+}
+
+
+def _build_ensemble_specs_for_mode(mode: DatasetMode) -> Tuple[Dict[str, Any], ...]:
+    prefix = "" if mode == "FULL_NAME" else f"{DATASET_MODE_SPECS[mode]['chain_prefix']}_"
+    b_tag = {
+        "PLAYER_J1": "PJ1",
+        "SCENARIO_C": "SCC",
+        "SCENARIO_B": "SCB",
+        "FULL_NAME": "FN",
+        "TRICODE": "TRI",
+    }[mode]
+    return (
+        {
+            "id": f"{prefix}ens_base3_union",
+            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر یکتای کل (Union)",
+            "method_badge": f"{b_tag}-ENS-BASE3-UNION",
+            "ensemble_group": "base3",
+            "pool_mode": "union",
+        },
+        {
+            "id": f"{prefix}ens_base3_aligned",
+            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر هم‌جهت اکثریت (Aligned)",
+            "method_badge": f"{b_tag}-ENS-BASE3-ALIGNED",
+            "ensemble_group": "base3",
+            "pool_mode": "aligned",
+        },
+        {
+            "id": f"{prefix}ens_ref3_union",
+            "name": "🔒 توافق مرجع (پایه ۱ + کشف ۱ و ۲) · استخر یکتای کل (Union)",
+            "method_badge": f"{b_tag}-ENS-REF3-UNION",
+            "ensemble_group": "ref3",
+            "pool_mode": "union",
+        },
+        {
+            "id": f"{prefix}ens_ref3_aligned",
+            "name": "🔒 توافق مرجع ۳تایی (پایه ۱ + کشف ۱ و ۲) · استخر هم‌جهت اکثریت (Aligned)",
+            "method_badge": f"{b_tag}-ENS-REF3-ALIGNED",
+            "ensemble_group": "ref3",
+            "pool_mode": "aligned",
+        },
+        {
+            "id": f"{prefix}ens_base5_union",
+            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر یکتای کل (Union)",
+            "method_badge": f"{b_tag}-ENS-BASE5-UNION",
+            "ensemble_group": "base5",
+            "pool_mode": "union",
+        },
+        {
+            "id": f"{prefix}ens_base5_aligned",
+            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر هم‌جهت اکثریت (Aligned)",
+            "method_badge": f"{b_tag}-ENS-BASE5-ALIGNED",
+            "ensemble_group": "base5",
+            "pool_mode": "aligned",
+        },
+    )
+
 
 ENSEMBLE_CHAIN_SPECS: Dict[str, Tuple[Dict[str, Any], ...]] = {
-    "FULL_NAME": (
-        {
-            "id": "ens_base3_union",
-            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر یکتای کل (Union)",
-            "method_badge": "FN-ENS-BASE3-UNION",
-            "ensemble_group": "base3",
-            "pool_mode": "union",
-        },
-        {
-            "id": "ens_base3_aligned",
-            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر هم‌جهت اکثریت (Aligned)",
-            "method_badge": "FN-ENS-BASE3-ALIGNED",
-            "ensemble_group": "base3",
-            "pool_mode": "aligned",
-        },
-        {
-            "id": "ens_ref3_union",
-            "name": "🔒 توافق مرجع (پایه ۱ + کشف ۱ و ۲) · استخر یکتای کل (Union)",
-            "method_badge": "FN-ENS-REF3-UNION",
-            "ensemble_group": "ref3",
-            "pool_mode": "union",
-        },
-        {
-            "id": "ens_ref3_aligned",
-            "name": "🔒 توافق مرجع ۳تایی (پایه ۱ + کشف ۱ و ۲) · استخر هم‌جهت اکثریت (Aligned)",
-            "method_badge": "FN-ENS-REF3-ALIGNED",
-            "ensemble_group": "ref3",
-            "pool_mode": "aligned",
-        },
-        {
-            "id": "ens_base5_union",
-            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر یکتای کل (Union)",
-            "method_badge": "FN-ENS-BASE5-UNION",
-            "ensemble_group": "base5",
-            "pool_mode": "union",
-        },
-        {
-            "id": "ens_base5_aligned",
-            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر هم‌جهت اکثریت (Aligned)",
-            "method_badge": "FN-ENS-BASE5-ALIGNED",
-            "ensemble_group": "base5",
-            "pool_mode": "aligned",
-        },
-    ),
-    "TRICODE": (
-        {
-            "id": "tricode_ens_base3_union",
-            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر یکتای کل (Union)",
-            "method_badge": "TRI-ENS-BASE3-UNION",
-            "ensemble_group": "base3",
-            "pool_mode": "union",
-        },
-        {
-            "id": "tricode_ens_base3_aligned",
-            "name": "🔒 توافق ۳ پایه (۱+۲+۳) · استخر هم‌جهت اکثریت (Aligned)",
-            "method_badge": "TRI-ENS-BASE3-ALIGNED",
-            "ensemble_group": "base3",
-            "pool_mode": "aligned",
-        },
-        {
-            "id": "tricode_ens_ref3_union",
-            "name": "🔒 توافق مرجع (پایه ۱ + کشف ۱ و ۲) · استخر یکتای کل (Union)",
-            "method_badge": "TRI-ENS-REF3-UNION",
-            "ensemble_group": "ref3",
-            "pool_mode": "union",
-        },
-        {
-            "id": "tricode_ens_ref3_aligned",
-            "name": "🔒 توافق مرجع ۳تایی (پایه ۱ + کشف ۱ و ۲) · استخر هم‌جهت اکثریت (Aligned)",
-            "method_badge": "TRI-ENS-REF3-ALIGNED",
-            "ensemble_group": "ref3",
-            "pool_mode": "aligned",
-        },
-        {
-            "id": "tricode_ens_base5_union",
-            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر یکتای کل (Union)",
-            "method_badge": "TRI-ENS-BASE5-UNION",
-            "ensemble_group": "base5",
-            "pool_mode": "union",
-        },
-        {
-            "id": "tricode_ens_base5_aligned",
-            "name": "🔒 اَبَرتوافق ۵ پایه (۱ تا ۵) · استخر هم‌جهت اکثریت (Aligned)",
-            "method_badge": "TRI-ENS-BASE5-ALIGNED",
-            "ensemble_group": "base5",
-            "pool_mode": "aligned",
-        },
-    ),
+    m: _build_ensemble_specs_for_mode(m) for m in DATASET_MODES
 }
 
 ENSEMBLE_SPECS_BY_ID: Dict[str, Dict[str, Any]] = {
@@ -365,8 +538,8 @@ ENSEMBLE_SPECS_BY_ID: Dict[str, Dict[str, Any]] = {
 ALL_ENSEMBLE_CHAIN_IDS: set[str] = set(ENSEMBLE_SPECS_BY_ID.keys())
 
 
-def _clean_mode(timeframe: Optional[str]) -> str:
-    return normalize_gematria_mode(timeframe)
+def _clean_mode(timeframe: Optional[str]) -> DatasetMode:
+    return normalize_dataset_mode(timeframe, default=DEFAULT_DATASET_MODE)
 
 
 def resolve_ensemble_id_for_mode(raw_id: Optional[str], timeframe: Optional[str]) -> Optional[str]:
@@ -384,19 +557,27 @@ def resolve_ensemble_id_for_mode(raw_id: Optional[str], timeframe: Optional[str]
         "ens_base5_aligned",
     )
     stripped = cid
-    for pref in ("tricode_", "weekly_", "fullname_", "daily_"):
+    for pref in (
+        "player_j1_",
+        "scenario_c_",
+        "scenario_b_",
+        "tricode_",
+        "weekly_",
+        "fullname_",
+        "daily_",
+    ):
         if stripped.startswith(pref):
             stripped = stripped[len(pref) :]
             break
     if stripped in base_suffixes:
-        return f"tricode_{stripped}" if mode == "TRICODE" else stripped
+        return stripped if mode == "FULL_NAME" else f"{DATASET_MODE_SPECS[mode]['chain_prefix']}_{stripped}"
     if cid in ENSEMBLE_SPECS_BY_ID:
         return cid
     return None
 
 
-def build_virtual_ensemble_chains(timeframe: str = "FULL_NAME") -> List[Dict[str, Any]]:
-    """Build the 6 read-only locked virtual ensemble chains for `FULL_NAME` or `TRICODE`."""
+def build_virtual_ensemble_chains(timeframe: str = DEFAULT_DATASET_MODE) -> List[Dict[str, Any]]:
+    """Build the 6 read-only locked virtual ensemble chains for any of the 5 DatasetModes."""
     mode = _clean_mode(timeframe)
     out: List[Dict[str, Any]] = []
     for spec in ENSEMBLE_CHAIN_SPECS[mode]:
@@ -424,6 +605,18 @@ def build_virtual_ensemble_chains(timeframe: str = "FULL_NAME") -> List[Dict[str
 
 
 DISCOVERY_SLOT_SPECS: Dict[str, Tuple[Tuple[str, int, str, str], ...]] = {
+    "PLAYER_J1": (
+        ("player_j1_discovery_1", 1, "🧪 فرمول کشف ۱", "PLAYERJ1-DISC-1"),
+        ("player_j1_discovery_2", 2, "🧪 فرمول کشف ۲", "PLAYERJ1-DISC-2"),
+    ),
+    "SCENARIO_C": (
+        ("scenario_c_discovery_1", 1, "🧪 فرمول کشف ۱", "SCENARIOC-DISC-1"),
+        ("scenario_c_discovery_2", 2, "🧪 فرمول کشف ۲", "SCENARIOC-DISC-2"),
+    ),
+    "SCENARIO_B": (
+        ("scenario_b_discovery_1", 1, "🧪 فرمول کشف ۱", "SCENARIOB-DISC-1"),
+        ("scenario_b_discovery_2", 2, "🧪 فرمول کشف ۲", "SCENARIOB-DISC-2"),
+    ),
     "FULL_NAME": (
         ("fullname_discovery_1", 1, "🧪 فرمول کشف ۱", "FULLNAME-DISC-1"),
         ("fullname_discovery_2", 2, "🧪 فرمول کشف ۲", "FULLNAME-DISC-2"),
@@ -441,21 +634,45 @@ ALL_DISCOVERY_SLOT_IDS: Dict[str, Tuple[str, int, str, str]] = {
 
 
 def resolve_discovery_slot_for_mode(raw_id: Optional[str], timeframe: Optional[str]) -> Optional[str]:
-    """Resolve discovery slot aliases (`discovery_1`, `daily_discovery_1`, `fullname_discovery_1`, etc.) to active mode."""
+    """Resolve discovery slot aliases (`discovery_1`, `daily_discovery_1`, etc.) to active mode."""
     cid = str(raw_id or "").strip().lower()
     if not cid:
         return None
     if cid in ALL_DISCOVERY_SLOT_IDS:
         return cid
     mode = _clean_mode(timeframe)
-    if cid in ("discovery_1", "daily_discovery_1", "weekly_discovery_1"):
-        return "tricode_discovery_1" if mode == "TRICODE" else "fullname_discovery_1"
-    if cid in ("discovery_2", "daily_discovery_2", "weekly_discovery_2"):
-        return "tricode_discovery_2" if mode == "TRICODE" else "fullname_discovery_2"
+    if cid.endswith("discovery_1"):
+        return str(DATASET_MODE_SPECS[mode]["disc1_id"])
+    if cid.endswith("discovery_2"):
+        return str(DATASET_MODE_SPECS[mode]["disc2_id"])
     return None
 
 
+_DIFF_DISC_1_STEPS: List[Dict[str, Any]] = [
+    {"col_key": "Channel_C_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True, "label": "Channel_C_Score (sign_range)"},
+    {"col_key": "Net_Polarity", "mode": "sign_range", "tolerance": 0.0, "enabled": True, "label": "Net_Polarity (sign_range)"},
+    {"col_key": "Harmony_Ratio", "mode": "sign_range", "tolerance": 0.0, "enabled": True, "label": "Harmony_Ratio (sign_range)"},
+    {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Polarity_Lock (دقیق)"},
+    {"col_key": "Astro_Power_Raw", "mode": "sign_range", "tolerance": 0.0, "enabled": True, "label": "Astro_Power_Raw (sign_range)"},
+    {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "Ruler_Sync (دقیق)"},
+]
+
+_DIFF_DISC_2_STEPS: List[Dict[str, Any]] = [
+    {"col_key": "Channel_D_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True, "label": "Channel_D_Score (sign_range)"},
+    {"col_key": "Fast5_Net", "mode": "sign_range", "tolerance": 0.0, "enabled": True, "label": "Fast5_Net (sign_range)"},
+    {"col_key": "Net_BCD_Total", "mode": "sign_range", "tolerance": 0.0, "enabled": True, "label": "Net_BCD_Total (sign_range)"},
+    {"col_key": "Hard_Aspect_Pct", "mode": "sign_range", "tolerance": 0.0, "enabled": True, "label": "Hard_Aspect_Pct (sign_range)"},
+    {"col_key": "Outer5_Net", "mode": "sign_range", "tolerance": 0.0, "enabled": True, "label": "Outer5_Net (sign_range)"},
+    {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True, "label": "BCD_Phase (دقیق)"},
+]
+
 DEFAULT_DISCOVERY_SLOT_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "player_j1_discovery_1": {"min_samples": 5, "steps": copy.deepcopy(_DIFF_DISC_1_STEPS)},
+    "player_j1_discovery_2": {"min_samples": 5, "steps": copy.deepcopy(_DIFF_DISC_2_STEPS)},
+    "scenario_c_discovery_1": {"min_samples": 5, "steps": copy.deepcopy(_DIFF_DISC_1_STEPS)},
+    "scenario_c_discovery_2": {"min_samples": 5, "steps": copy.deepcopy(_DIFF_DISC_2_STEPS)},
+    "scenario_b_discovery_1": {"min_samples": 5, "steps": copy.deepcopy(_DIFF_DISC_1_STEPS)},
+    "scenario_b_discovery_2": {"min_samples": 5, "steps": copy.deepcopy(_DIFF_DISC_2_STEPS)},
     "fullname_discovery_1": {
         "min_samples": 5,
         "steps": [
@@ -575,6 +792,9 @@ def build_discovery_slot_title(
 
 
 BASE1_SLOT_SPECS: Dict[str, Tuple[str, str, str]] = {
+    "PLAYER_J1": ("nba-player-j1-base-1", "🔒 فرمول پایه ۱", "NBA-PLAYERJ1-BASE1"),
+    "SCENARIO_C": ("nba-scenario-c-base-1", "🔒 فرمول پایه ۱", "NBA-SCENARIOC-BASE1"),
+    "SCENARIO_B": ("nba-scenario-b-base-1", "🔒 فرمول پایه ۱", "NBA-SCENARIOB-BASE1"),
     "FULL_NAME": ("nba-fullname-base-1", "🔒 فرمول پایه ۱", "NBA-FULLNAME-BASE1"),
     "TRICODE": ("nba-tricode-base-1", "🔒 فرمول پایه ۱", "NBA-TRICODE-BASE1"),
 }
@@ -585,15 +805,27 @@ ALL_BASE1_SLOT_IDS: Dict[str, Tuple[str, str, str]] = {
 
 
 def resolve_base1_slot_for_mode(raw_id: Optional[str], timeframe: Optional[str]) -> Optional[str]:
-    """Resolve Base 1 slot aliases (`base_1`, `fullname_base_1`, `tricode_base_1`, `nba-fullname-base-1`, etc.) to active mode."""
+    """Resolve Base 1 slot aliases (`base_1`, `player_j1_base_1`, etc.) to active mode."""
     cid = str(raw_id or "").strip().lower()
     if not cid:
         return None
     if cid in ALL_BASE1_SLOT_IDS:
         return cid
     mode = _clean_mode(timeframe)
-    if cid in ("base_1", "base1", "nba_base_1", "nba-base-1", "fullname_base_1", "tricode_base_1", "daily_base_1", "weekly_base_1"):
-        return "nba-tricode-base-1" if mode == "TRICODE" else "nba-fullname-base-1"
+    if cid in (
+        "base_1",
+        "base1",
+        "nba_base_1",
+        "nba-base-1",
+        "player_j1_base_1",
+        "scenario_c_base_1",
+        "scenario_b_base_1",
+        "fullname_base_1",
+        "tricode_base_1",
+        "daily_base_1",
+        "weekly_base_1",
+    ):
+        return str(DATASET_MODE_SPECS[mode]["base1_id"])
     return None
 
 
@@ -734,8 +966,11 @@ class _IndexedDataset:
         self.actual_dirs: List[str] = []
         self.game_ids: List[str] = []
         self.game_meta: List[Dict[str, Any]] = []
-        self.str_by_col: Dict[int, List[str]] = {c.index: [] for c in COLUMNS_94}
-        self.num_by_col: Dict[int, List[Optional[float]]] = {c.index: [] for c in num_specs}
+        all_specs = [*COLUMNS_94, *DERIVED_COLUMNS]
+        self.str_by_col: Dict[int, List[str]] = {c.index: [] for c in all_specs}
+        self.num_by_col: Dict[int, List[Optional[float]]] = {
+            c.index: [] for c in all_specs if c.has_numeric
+        }
 
         meta_offset = 3
         meta_len = len(_META_SQL_SPECS)  # 26
@@ -789,6 +1024,23 @@ class _IndexedDataset:
             for n_i, c in enumerate(num_specs):
                 val = r[num_offset + n_i]
                 self.num_by_col[c.index].append(float(val) if val is not None else None)
+
+            # Derived Column 95: Net_BCD_Total = Channel_B_Score (44) + Channel_C_Score (46) + Channel_D_Score (48)
+            b_val = self.num_by_col[44][pos_i]
+            c_val = self.num_by_col[46][pos_i]
+            d_val = self.num_by_col[48][pos_i]
+            if b_val is None and c_val is None and d_val is None:
+                self.num_by_col[NET_BCD_TOTAL_SPEC.index].append(None)
+                self.str_by_col[NET_BCD_TOTAL_SPEC.index].append("")
+            else:
+                net_bcd = round(float(b_val or 0.0) + float(c_val or 0.0) + float(d_val or 0.0), 4)
+                if abs(net_bcd) <= 1e-9:
+                    net_bcd = 0.0
+                    net_str = "0"
+                else:
+                    net_str = f"{net_bcd:+.4f}".rstrip("0").rstrip(".")
+                self.num_by_col[NET_BCD_TOTAL_SPEC.index].append(net_bcd)
+                self.str_by_col[NET_BCD_TOTAL_SPEC.index].append(net_str)
 
         self.game_id_to_pos: Dict[str, int] = {}
         self.date_to_positions: Dict[str, List[int]] = {}
@@ -849,13 +1101,7 @@ class _IndexedDataset:
         self.col_bounds: Dict[int, Tuple[float, float]] = {}
         self.sorted_num_index: Dict[int, Tuple[List[float], List[int]]] = {}
 
-        self.tie_feature_cols: List[int] = [
-            c.index
-            for c in COLUMNS_94
-            if c.index not in NON_PREDICTIVE_INDICES and c.kind in ("categorical", "discrete_numeric")
-        ]
-
-        for c in COLUMNS_94:
+        for c in all_specs:
             if c.kind == "blank":
                 continue
             by_str: Dict[str, int] = {}
@@ -883,6 +1129,80 @@ class _IndexedDataset:
                         prefix_masks[idx_p + 1] = acc
                     self.col_bounds[c.index] = (s_vals[0], s_vals[-1])
                     self.sorted_num_index[c.index] = (s_vals, prefix_masks)
+
+        # Auto-detect differential dataset mode (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`, or uploaded differential table)
+        emp_diff = (
+            self.col_bounds.get(29, (0.0, 0.0))[0] < -1e-6
+            and self.col_bounds.get(40, (0.0, 0.0))[0] < -1e-6
+        )
+        self.is_differential: bool = bool(is_differential_mode(self.timeframe) or emp_diff)
+
+        self.tie_feature_cols: List[int] = [
+            c.index
+            for c in COLUMNS_94
+            if c.index not in NON_PREDICTIVE_INDICES
+            and c.kind in ("categorical", "discrete_numeric")
+            and not (self.is_differential and c.col_key in DIFFERENTIAL_EXCLUDED_COL_KEYS)
+        ]
+
+        # Symmetric Sign-Preserving Quantiles (`q33`, `q50`, `q67` on `|x| > 0`) locked EXCLUSIVELY on Train `< 2026-10-01`
+        train_s_bits: List[int] = [
+            sb for sb, dt in enumerate(self.settled_dates) if dt < TRAIN_CUTOFF_DATE
+        ]
+        if not train_s_bits and self.num_settled > 0:
+            # Chronological fallback only for synthetic test fixtures that have 0 dates prior to 2026-10-01
+            train_s_bits = list(range(max(1, int(self.num_settled * 0.75))))
+        self.train_settled_count: int = len(train_s_bits)
+
+        def _interp_q(sorted_abs: List[float], q_frac: float, default_v: float) -> float:
+            if not sorted_abs:
+                return default_v
+            pf = q_frac * (len(sorted_abs) - 1)
+            lo_i = int(math.floor(pf))
+            hi_i = int(math.ceil(pf))
+            return float(sorted_abs[lo_i] + (pf - lo_i) * (sorted_abs[hi_i] - sorted_abs[lo_i]))
+
+        self.sign_quantiles: Dict[int, Dict[str, Any]] = {}
+        self.row_sign_bins: Dict[int, List[str]] = {}
+        self.sign_bin_masks: Dict[int, Dict[str, int]] = {}
+        self.row_sign_bins_q33: Dict[int, List[str]] = {}
+        self.sign_bin_masks_q33: Dict[int, Dict[str, int]] = {}
+
+        for c in all_specs:
+            if not c.has_numeric or c.col_key not in DIFFERENTIAL_SIGNED_COL_KEYS:
+                continue
+            c_nums = self.num_by_col[c.index]
+            abs_nz = sorted(
+                abs(v)
+                for sb in train_s_bits
+                if (v := c_nums[self.settled_positions[sb]]) is not None and abs(v) > 1e-9
+            )
+            q33 = round(_interp_q(abs_nz, 1.0 / 3.0, 0.5), 6)
+            q50 = round(_interp_q(abs_nz, 0.50, 1.0), 6)
+            q67 = round(_interp_q(abs_nz, 2.0 / 3.0, 1.5), 6)
+            self.sign_quantiles[c.index] = {
+                "q33": q33,
+                "q50": q50,
+                "q67": q67,
+                "train_nonzero_n": len(abs_nz),
+                "train_cutoff_date": TRAIN_CUTOFF_DATE,
+            }
+            bins5 = [classify_sign_bin_5(v, q50) for v in c_nums]
+            bins7 = [classify_sign_bin_7(v, q33, q67) for v in c_nums]
+            self.row_sign_bins[c.index] = bins5
+            self.row_sign_bins_q33[c.index] = bins7
+
+            m5: Dict[str, int] = {}
+            m7: Dict[str, int] = {}
+            for s_bit, pos in enumerate(self.settled_positions):
+                b5 = bins5[pos]
+                if b5:
+                    m5[b5] = m5.get(b5, 0) | (1 << s_bit)
+                b7 = bins7[pos]
+                if b7:
+                    m7[b7] = m7.get(b7, 0) | (1 << s_bit)
+            self.sign_bin_masks[c.index] = m5
+            self.sign_bin_masks_q33[c.index] = m7
 
         # Leak-free intra-season pre-game records (`Game_Date_ET < Target_Game_Date_ET` within same season)
         self.pregame_records: List[Dict[str, Any]] = compute_intra_season_pregame_records(self)
@@ -999,14 +1319,14 @@ class _IndexedDataset:
         gm = self.game_meta[daily_pos]
 
         if compact:
-            wanted = set(KEY_GRID_COLUMNS) | set(CORE_3X3_COLUMNS) | set(extra_keys) | {"Ruler_Sync"}
+            wanted = set(KEY_GRID_COLUMNS) | set(CORE_3X3_COLUMNS) | set(extra_keys) | {"Ruler_Sync", "Net_BCD_Total"}
             cells = {
                 c.col_key: self.str_by_col[c.index][daily_pos]
-                for c in COLUMNS_94
+                for c in (*COLUMNS_94, *DERIVED_COLUMNS)
                 if c.col_key in wanted
             }
         else:
-            cells = {c.col_key: self.str_by_col[c.index][daily_pos] for c in COLUMNS_94}
+            cells = {c.col_key: self.str_by_col[c.index][daily_pos] for c in (*COLUMNS_94, *DERIVED_COLUMNS)}
 
         away_sc = int(round(open_p)) if open_p is not None else None
         home_sc = int(round(close_p)) if close_p is not None else None
@@ -1017,6 +1337,7 @@ class _IndexedDataset:
             "row_order": self.row_orders[daily_pos],
             "timeframe": self.timeframe,
             "gematria_mode": self.gematria_mode,
+            "is_differential": self.is_differential,
             "date": self.dates[daily_pos],
             "date_raw": self.str_by_col[2][daily_pos] or self.dates[daily_pos],
             "day": self.str_by_col[1][daily_pos],
@@ -1032,6 +1353,7 @@ class _IndexedDataset:
             "price_change": margin_sc,
             "return_pct": total_pts,
             "actual_dir": self.actual_dirs[daily_pos],
+            "net_bcd_total": self.num_by_col[NET_BCD_TOTAL_SPEC.index][daily_pos],
             "prim": [
                 self.str_by_col[15][daily_pos],
                 self.str_by_col[16][daily_pos],
@@ -1072,7 +1394,7 @@ class SmartNarrowingEngine:
         parquet_path: Path,
         conn: Optional[duckdb.DuckDBPyConnection] = None,
         tbl: str = "",
-        timeframe: str = "FULL_NAME",
+        timeframe: str = DEFAULT_DATASET_MODE,
     ) -> _IndexedDataset:
         tf = _clean_mode(timeframe)
         mtime = parquet_path.stat().st_mtime_ns
@@ -1104,17 +1426,34 @@ class SmartNarrowingEngine:
         self,
         profile_id: str,
         parquet_path: Path,
-        timeframe: str = "FULL_NAME",
+        timeframe: str = DEFAULT_DATASET_MODE,
     ) -> Dict[str, Dict[str, Any]]:
         tf = _clean_mode(timeframe)
         idx_ds = self._get_indexed(profile_id, parquet_path, timeframe=tf)
         out: Dict[str, Dict[str, Any]] = {}
-        for c in COLUMNS_94:
+        for c in (*COLUMNS_94, *DERIVED_COLUMNS):
             if c.kind == "blank" or c.is_outcome:
                 continue
             fam_key, fam_lbl = get_column_family_info(c)
             eligible = c.index not in NON_PREDICTIVE_INDICES
-            if c.has_numeric and c.index in idx_ds.col_bounds:
+            if idx_ds.is_differential and c.col_key in DIFFERENTIAL_EXCLUDED_COL_KEYS:
+                eligible = False
+
+            if idx_ds.is_differential and c.has_numeric and c.col_key in DIFFERENTIAL_SIGNED_COL_KEYS:
+                mn, mx = idx_ds.col_bounds.get(c.index, (0.0, 0.0))
+                out[c.col_key] = {
+                    "col_key": c.col_key,
+                    "eligible": eligible,
+                    "mode": "sign_range",
+                    "tolerance": 0.0,
+                    "has_numeric_bounds": c.index in idx_ds.col_bounds,
+                    "excel_min": round(float(mn), 4),
+                    "excel_max": round(float(mx), 4),
+                    "sign_quantiles": idx_ds.sign_quantiles.get(c.index),
+                    "family_key": fam_key,
+                    "family_label": fam_lbl,
+                }
+            elif c.has_numeric and c.index in idx_ds.col_bounds:
                 mn, mx = idx_ds.col_bounds[c.index]
                 span = mx - mn if mx > mn else 0.0
                 if c.kind == "discrete_numeric":
@@ -1153,7 +1492,7 @@ class SmartNarrowingEngine:
         parquet_path: Path,
         chains_for_tf: Sequence[Dict[str, Any]],
         target_date: Optional[str] = None,
-        timeframe: str = "FULL_NAME",
+        timeframe: str = DEFAULT_DATASET_MODE,
         target_game_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
@@ -1171,14 +1510,15 @@ class SmartNarrowingEngine:
         t_date, resolved_gid, t_pos = idx_ds.resolve_target_pos(target_date, target_game_id)
         strict_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=False)
 
-        base_id = "nba-tricode-base-1" if tf == "TRICODE" else "nba-fullname-base-1"
-        disc1_id = "tricode_discovery_1" if tf == "TRICODE" else "fullname_discovery_1"
-        disc2_id = "tricode_discovery_2" if tf == "TRICODE" else "fullname_discovery_2"
+        spec_m = DATASET_MODE_SPECS[tf]
+        base_id = str(spec_m["base1_id"])
+        disc1_id = str(spec_m["disc1_id"])
+        disc2_id = str(spec_m["disc2_id"])
 
         by_id = {str(ch.get("id") or ""): ch for ch in chains_for_tf}
         base_chain = by_id.get(base_id) or next(
             (ch for ch in chains_for_tf if ch.get("locked_builtin") and not ch.get("is_ensemble")),
-            (DEFAULT_TRICODE_PRIORITY_CHAINS[0] if tf == "TRICODE" else DEFAULT_FULLNAME_PRIORITY_CHAINS[0]),
+            DEFAULT_PRIORITY_CHAINS_BY_MODE[tf][0],
         )
 
         ref_specs: List[Tuple[str, str, Dict[str, Any]]] = [("builtin_1", "پایه ۱", base_chain)]
@@ -1195,7 +1535,7 @@ class SmartNarrowingEngine:
         down_votes = 0
 
         for slot_type, short_lbl, ch_obj in ref_specs:
-            resolved = self._resolve_chain_steps(ch_obj.get("steps") or [])
+            resolved = self._resolve_chain_steps(ch_obj.get("steps") or [], is_differential=idx_ds.is_differential)
             safe_min = max(1, int(ch_obj.get("min_samples") or 5))
             max_cap = ch_obj.get("max_cap")
             ord_mode = str(ch_obj.get("order_mode") or "priority")
@@ -1388,7 +1728,7 @@ class SmartNarrowingEngine:
         short_label: str,
         tf: str,
     ) -> Dict[str, Any]:
-        resolved = self._resolve_chain_steps(ch_obj.get("steps") or [])
+        resolved = self._resolve_chain_steps(ch_obj.get("steps") or [], is_differential=is_differential_mode(tf))
         safe_min = max(1, int(ch_obj.get("min_samples") or 5))
         raw_cap = ch_obj.get("max_cap")
         max_cap = int(raw_cap) if (raw_cap is not None and int(raw_cap) > 0) else None
@@ -1425,7 +1765,7 @@ class SmartNarrowingEngine:
         if ens_spec is None:
             raise KeyError(f"فرمول توافقی '{ensemble_id}' یافت نشد.")
         mode = _clean_mode(tf)
-        base_list = DEFAULT_TRICODE_PRIORITY_CHAINS if mode == "TRICODE" else DEFAULT_FULLNAME_PRIORITY_CHAINS
+        base_list = DEFAULT_PRIORITY_CHAINS_BY_MODE[mode]
         by_id = {str(ch.get("id") or ""): ch for ch in (chains_for_tf or [])}
         persian_nums = ("۱", "۲", "۳", "۴", "۵")
 
@@ -1458,8 +1798,9 @@ class SmartNarrowingEngine:
         else:
             b1_obj = by_id.get(base_list[0]["id"]) or base_list[0]
             compiled.append(self._compile_member_chain(b1_obj, "builtin_1", "پایه ۱", mode))
-            disc1_id = "tricode_discovery_1" if mode == "TRICODE" else "fullname_discovery_1"
-            disc2_id = "tricode_discovery_2" if mode == "TRICODE" else "fullname_discovery_2"
+            spec_m = DATASET_MODE_SPECS[mode]
+            disc1_id = str(spec_m["disc1_id"])
+            disc2_id = str(spec_m["disc2_id"])
             for slot_type, short_lbl, sid in (
                 ("discovery_1", "کشف ۱", disc1_id),
                 ("discovery_2", "کشف ۲", disc2_id),
@@ -1855,8 +2196,9 @@ class SmartNarrowingEngine:
                 arr.append(cached_ev)
             dense_member_evals[m_sig] = arr
 
-        disc1_id = "tricode_discovery_1" if tf == "TRICODE" else "fullname_discovery_1"
-        disc2_id = "tricode_discovery_2" if tf == "TRICODE" else "fullname_discovery_2"
+        spec_m = DATASET_MODE_SPECS[tf]
+        disc1_id = str(spec_m["disc1_id"])
+        disc2_id = str(spec_m["disc2_id"])
         by_id = {str(ch.get("id") or ""): ch for ch in (chains_for_tf or [])}
         has_disc1 = bool(
             by_id.get(disc1_id)
@@ -2193,6 +2535,65 @@ class SmartNarrowingEngine:
         tolerance: float,
     ) -> Tuple[int, str, Optional[Tuple[float, float]]]:
         t_str = idx_ds.str_by_col[spec.index][target_pos]
+        is_signed_diff_col = idx_ds.is_differential and spec.col_key in DIFFERENTIAL_SIGNED_COL_KEYS
+
+        # Symmetric Sign-Preserving Binning (`sign_range`) locked strictly on Train `< 2026-10-01`:
+        # Negative (< 0), Zero (== 0), and Positive (> 0) values NEVER share a bin.
+        if mode in ("sign_range", "sign_q50", "sign_q33_67") or (is_signed_diff_col and mode == "range" and float(tolerance) == 0.0):
+            if not spec.has_numeric or spec.index not in idx_ds.num_by_col:
+                return 0, "N/A", None
+            t_num = idx_ds.num_by_col[spec.index][target_pos]
+            if t_num is None:
+                return 0, "N/A", None
+            tol_f = float(tolerance or 0.0)
+            q_info = idx_ds.sign_quantiles.get(spec.index)
+
+            if mode == "sign_q33_67" or (mode == "sign_range" and abs(tol_f - 0.33) < 1e-3):
+                if q_info is not None and spec.index in idx_ds.row_sign_bins_q33:
+                    bin_name = idx_ds.row_sign_bins_q33[spec.index][target_pos]
+                    mask = idx_ds.sign_bin_masks_q33[spec.index].get(bin_name, 0)
+                    return mask, f"{t_str} [{bin_name}]", None
+
+            if abs(tol_f) <= 1e-9 and q_info is not None and spec.index in idx_ds.row_sign_bins:
+                bin_name = idx_ds.row_sign_bins[spec.index][target_pos]
+                mask = idx_ds.sign_bin_masks[spec.index].get(bin_name, 0)
+                q50 = float(q_info["q50"])
+                ex_min, ex_max = idx_ds.col_bounds.get(spec.index, (-q50, q50))
+                if bin_name == "STRONG_NEG":
+                    bounds: Optional[Tuple[float, float]] = (round(min(ex_min, -q50), 4), round(-q50, 4))
+                elif bin_name == "MILD_NEG":
+                    bounds = (round(-q50, 4), -0.0001)
+                elif bin_name == "ZERO":
+                    bounds = (0.0, 0.0)
+                elif bin_name == "MILD_POS":
+                    bounds = (0.0001, round(q50, 4))
+                else:
+                    bounds = (round(q50, 4), round(max(ex_max, q50), 4))
+                return mask, f"{t_str} [{bin_name}]", bounds
+
+            # Sign-clamped tolerance range (`tol_f > 0`): strictly locked inside `< 0`, `== 0`, or `> 0`
+            if spec.index not in idx_ds.col_bounds:
+                return 0, "N/A", None
+            ex_min, ex_max = idx_ds.col_bounds[spec.index]
+            if abs(t_num) <= 1e-9:
+                mask = idx_ds.sign_bin_masks.get(spec.index, {}).get(
+                    "ZERO", idx_ds.range_bitmask(spec.index, -1e-9, 1e-9)
+                )
+                return mask, f"{t_str} [ZERO]", (0.0, 0.0)
+            if t_num < 0.0:
+                lo = round(max(ex_min, t_num - tol_f), 4)
+                hi = min(-1e-7, round(t_num + tol_f, 4))
+                if lo > hi:
+                    lo = hi
+                mask = idx_ds.range_bitmask(spec.index, lo, hi)
+                return mask, f"{t_str} [{lo:g} .. <0]", (lo, round(hi, 7))
+            lo = max(1e-7, round(t_num - tol_f, 4))
+            hi = round(min(ex_max, t_num + tol_f), 4)
+            if lo > hi:
+                hi = lo
+            mask = idx_ds.range_bitmask(spec.index, lo, hi)
+            return mask, f"{t_str} [>0 .. {hi:g}]", (round(lo, 7), hi)
+
         use_range = (mode == "range" or tolerance > 0) and spec.has_numeric and spec.index in idx_ds.col_bounds
 
         if use_range:
@@ -2200,10 +2601,32 @@ class SmartNarrowingEngine:
             if t_num is None:
                 return 0, "N/A", None
             ex_min, ex_max = idx_ds.col_bounds[spec.index]
-            lo = round(max(ex_min, t_num - float(tolerance)), 4)
-            hi = round(min(ex_max, t_num + float(tolerance)), 4)
+            tol_f = float(tolerance)
+            if is_signed_diff_col:
+                # Even if legacy `mode == "range"` is invoked on a signed differential column, enforce strict sign boundary!
+                if abs(t_num) <= 1e-9:
+                    mask = idx_ds.sign_bin_masks.get(spec.index, {}).get(
+                        "ZERO", idx_ds.range_bitmask(spec.index, -1e-9, 1e-9)
+                    )
+                    return mask, f"{t_str} [ZERO]", (0.0, 0.0)
+                if t_num < 0.0:
+                    lo = round(max(ex_min, t_num - tol_f), 4)
+                    hi = min(-1e-7, round(t_num + tol_f, 4))
+                    if lo > hi:
+                        lo = hi
+                    mask = idx_ds.range_bitmask(spec.index, lo, hi)
+                    return mask, f"{t_str} [{lo:g} .. <0]", (lo, round(hi, 7))
+                lo = max(1e-7, round(t_num - tol_f, 4))
+                hi = round(min(ex_max, t_num + tol_f), 4)
+                if lo > hi:
+                    hi = lo
+                mask = idx_ds.range_bitmask(spec.index, lo, hi)
+                return mask, f"{t_str} [>0 .. {hi:g}]", (round(lo, 7), hi)
+
+            lo = round(max(ex_min, t_num - tol_f), 4)
+            hi = round(min(ex_max, t_num + tol_f), 4)
             mask = idx_ds.range_bitmask(spec.index, lo, hi)
-            if float(tolerance) == 0.0:
+            if tol_f == 0.0:
                 lbl = t_str
             elif spec.index in range(5, 19):
                 elem_part = t_str.split(" ")[-1] if " " in t_str else ""
@@ -2512,7 +2935,11 @@ class SmartNarrowingEngine:
         }
 
     @staticmethod
-    def _resolve_chain_steps(chain_steps: Sequence[Dict[str, Any]]) -> List[Tuple[ColumnSpec, str, float]]:
+    def _resolve_chain_steps(
+        chain_steps: Sequence[Dict[str, Any]],
+        *,
+        is_differential: bool = False,
+    ) -> List[Tuple[ColumnSpec, str, float]]:
         resolved: List[Tuple[ColumnSpec, str, float]] = []
         for raw_st in chain_steps:
             if not raw_st.get("enabled", True):
@@ -2523,8 +2950,13 @@ class SmartNarrowingEngine:
                 continue
             if sp.kind == "blank":
                 continue
+            if is_differential and sp.col_key in DIFFERENTIAL_EXCLUDED_COL_KEYS:
+                # Never allow difference-of-differences Spread_C_vs_B / Spread_Regime in differential modes
+                continue
             tol = float(raw_st.get("tolerance") or 0.0)
             mode = str(raw_st.get("mode") or ("range" if tol > 0 else "exact"))
+            if is_differential and sp.col_key in DIFFERENTIAL_SIGNED_COL_KEYS and mode == "range":
+                mode = "sign_range"
             resolved.append((sp, mode, tol))
         return resolved
 
@@ -2690,7 +3122,7 @@ class SmartNarrowingEngine:
             chain_col_keys: List[str] = []
         else:
             init_pool = idx_ds.walk_forward_pool_mask(t_date, include_today=include_today)
-            resolved_chain = self._resolve_chain_steps(chain_steps)
+            resolved_chain = self._resolve_chain_steps(chain_steps, is_differential=idx_ds.is_differential)
             ev = self._evaluate_day_narrowing(
                 idx_ds=idx_ds,
                 target_pos=t_pos,
@@ -2741,7 +3173,7 @@ class SmartNarrowingEngine:
         if is_ens:
             is_3of3_auto = bool(ev.get("is_unanimous"))
         elif consensus is not None:
-            is_3of3_auto = bool(consensus.get("unanimous") and consensus.get("consensus_dir") == pred_dir)
+            is_3of3_auto = bool(consensus.get("is_unanimous") and consensus.get("consensus_dir") == pred_dir)
         else:
             is_3of3_auto = True
 
@@ -2836,18 +3268,28 @@ class SmartNarrowingEngine:
         tol = f_st.get("tolerance")
         min_v = f_st.get("min")
         max_v = f_st.get("max")
+        f_mode = str(f_st.get("mode") or "").strip().lower()
 
         col_m: Optional[int] = None
         clamped_range: Optional[Tuple[float, float]] = None
 
-        if tol is not None and str(tol).strip() != "" and sp.has_numeric and sp.index in idx_ds.col_bounds:
+        if f_mode in ("sign_range", "sign_q50", "sign_q33_67"):
+            col_m, _, clamped_range = self._step_match_mask_for_day(
+                idx_ds, sp, t_pos, f_mode, float(tol or 0.0)
+            )
+        elif tol is not None and str(tol).strip() != "" and sp.has_numeric and sp.index in idx_ds.col_bounds:
             t_num = idx_ds.num_by_col[sp.index][t_pos]
             if t_num is not None:
-                ex_min, ex_max = idx_ds.col_bounds[sp.index]
-                lo = round(max(ex_min, t_num - float(tol)), 4)
-                hi = round(min(ex_max, t_num + float(tol)), 4)
-                col_m = idx_ds.range_bitmask(sp.index, lo, hi)
-                clamped_range = (lo, hi)
+                if idx_ds.is_differential and sp.col_key in DIFFERENTIAL_SIGNED_COL_KEYS:
+                    col_m, _, clamped_range = self._step_match_mask_for_day(
+                        idx_ds, sp, t_pos, "sign_range", float(tol)
+                    )
+                else:
+                    ex_min, ex_max = idx_ds.col_bounds[sp.index]
+                    lo = round(max(ex_min, t_num - float(tol)), 4)
+                    hi = round(min(ex_max, t_num + float(tol)), 4)
+                    col_m = idx_ds.range_bitmask(sp.index, lo, hi)
+                    clamped_range = (lo, hi)
         elif (min_v is not None and str(min_v).strip() != "") or (max_v is not None and str(max_v).strip() != ""):
             if sp.has_numeric and sp.index in idx_ds.col_bounds:
                 ex_min, ex_max = idx_ds.col_bounds[sp.index]
@@ -2970,7 +3412,7 @@ class SmartNarrowingEngine:
         filters: Sequence[Dict[str, Any]] = (),
         search: str = "",
         limit: int = 250,
-        timeframe: str = "FULL_NAME",
+        timeframe: str = DEFAULT_DATASET_MODE,
         target_game_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
@@ -3037,7 +3479,7 @@ class SmartNarrowingEngine:
         page_size: int = 20,
         full_columns: bool = False,
         extra_dropdown_cols: Sequence[str] = (),
-        timeframe: str = "FULL_NAME",
+        timeframe: str = DEFAULT_DATASET_MODE,
         reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
         consensus_sizing_enabled: bool = True,
         target_game_id: Optional[str] = None,
@@ -3168,6 +3610,8 @@ class SmartNarrowingEngine:
             for c_idx in priority_rec_cols:
                 if c_idx in active_col_indices:
                     continue
+                if idx_ds.is_differential and c_idx == 52:
+                    continue
                 sp_c = BY_INDEX[c_idx]
                 tv = idx_ds.str_by_col[c_idx][t_pos]
                 if not tv or tv == "N/A":
@@ -3229,7 +3673,7 @@ class SmartNarrowingEngine:
         pregame_meta = idx_ds.pregame_records[t_pos]
         man_pred_dir = score_projections["predicted_dir"]
         man_is_3of3 = bool(
-            consensus is not None and consensus.get("unanimous") and consensus.get("consensus_dir") == man_pred_dir
+            consensus is not None and consensus.get("is_unanimous") and consensus.get("consensus_dir") == man_pred_dir
         )
         man_conf = (
             round(score_projections["aligned_count"] / score_projections["total_twins"] * 100.0, 2)
@@ -3307,7 +3751,7 @@ class SmartNarrowingEngine:
             "gates_config": norm_gates_cfg,
         }
 
-    # ---- 3. Tab 3: Historical Scorecard Broken Down by `3/3` and `2/3` Consensus + Actionable vs NO_TRADE + PENDING ----
+    # ---- 3. Tab 3: Historical Scorecard Broken Down by `3/3` and `2/3` Consensus (100% Coverage, NO_TRADE = 0) ----
     def run_weekly_schedule(
         self,
         profile_id: str,
@@ -3322,7 +3766,7 @@ class SmartNarrowingEngine:
         include_pending_52: bool = True,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
-        timeframe: str = "FULL_NAME",
+        timeframe: str = DEFAULT_DATASET_MODE,
         ensemble_id: Optional[str] = None,
         reference_chains: Optional[Sequence[Dict[str, Any]]] = None,
         gates_config: Optional[Dict[str, Any]] = None,
@@ -3354,7 +3798,7 @@ class SmartNarrowingEngine:
             start_monday = second_dt
         elif w_norm in ("train_2022_26", "train_4seasons", "2022_26", "train"):
             start_monday = second_dt
-            season_start = resolve_current_nba_season_start(last_settled_date)
+            season_start = TRAIN_CUTOFF_DATE
             if not end_iso:
                 end_iso = (datetime.date.fromisoformat(season_start) - datetime.timedelta(days=1)).isoformat()
         elif w_norm in ("season_2026_27", "season", "current_season", "2026-27", "2026_27"):
@@ -3387,10 +3831,10 @@ class SmartNarrowingEngine:
             )
             resolved_chain: List[Tuple[ColumnSpec, str, float]] = []
         else:
-            resolved_chain = self._resolve_chain_steps(chain_steps)
+            resolved_chain = self._resolve_chain_steps(chain_steps, is_differential=idx_ds.is_differential)
 
         # Always compile the 3 reference formulas (`پایه ۱ + کشف ۱ + کشف ۲`) so EVERY game gets exact 3/3 vs 2/3 classification!
-        ref3_ens_id = "tricode_ens_ref3_aligned" if tf == "TRICODE" else "ens_ref3_aligned"
+        ref3_ens_id = str(DATASET_MODE_SPECS[tf]["default_ensemble_id"])
         ref3_spec, ref3_members, ref3_empty = self._resolve_ensemble_members(ref3_ens_id, tf, reference_chains)
 
         safe_min = max(1, int(min_samples))
@@ -3874,7 +4318,7 @@ class SmartNarrowingEngine:
             "weeks": weeks_list,
         }
 
-    # ---- 4. Walk-Forward 94-Column Priority Optimizer (`optimize_priority_columns`) ----
+    # ---- 4. Walk-Forward 94-Column + Net_BCD_Total Priority Optimizer (`optimize_priority_columns`) ----
     def optimize_priority_columns(
         self,
         profile_id: str,
@@ -3885,20 +4329,21 @@ class SmartNarrowingEngine:
         max_steps: int = 6,
         require_day_first: bool = False,
         target_window: str = "train_2022_26",
-        timeframe: str = "FULL_NAME",
+        timeframe: str = DEFAULT_DATASET_MODE,
         enforce_matchup_early: bool = True,
     ) -> Dict[str, Any]:
         """
         Leak-Free Multi-Game Beam-Search Walk-Forward (`Game_Date_ET < Target_Game_Date_ET`) Priority Optimizer
-        across all predictive columns of the 94-column NBA dataset (`FULL_NAME` or `TRICODE`).
+        across all 5 NBA DatasetModes (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`, `FULL_NAME`, `TRICODE`).
 
-        Supports:
-          - `enforce_matchup_early=True`: guarantees every candidate chain includes BOTH a Host/Away Matchup
-            predictor from `AR..AZ` (`Channel_B/C/D_Score`, `BCD_Phase`, `Spread_C_vs_B`, `Spread_Regime`)
-            AND a Local Arena Horizon/Polarity predictor (`Ruler_Sync` or `Polarity_Lock`) within `steps[:3]`.
-          - `target_window="train_2022_26"`: zero-overfitting Out-of-Sample discovery mode that computes
-            bounds, beam search, and candidate ranking strictly on Train (`Game_Date_ET < 2026-10-01`, 4 seasons
-            `2022-23..2025-26`) and reports `2026-27` strictly as a Blind Out-of-Sample (`OOS`) test window.
+        Strict Zero-Leakage & Differential Guarantees:
+          - In differential modes (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`), `Spread_C_vs_B` and `Spread_Regime`
+            are strictly excluded, `Net_BCD_Total = Channel_B + Channel_C + Channel_D` is included as a first-class
+            feature, all signed differential features use symmetric `sign_range` locked on Train `< 2026-10-01`,
+            and `enforce_matchup_early=True` requires at least 2 team/player differential columns in `steps[:3]`.
+          - `target_window="train_2022_26"`: computes quantiles, bounds, beam search, and candidate ranking
+            100% exclusively on Train (`Game_Date_ET < "2026-10-01"`) so `2026-27`, `30d`, and `14d` are pure
+            Blind Out-of-Sample (`Selection Bias = 0`) windows.
         """
         t0 = time.perf_counter()
         tf = _clean_mode(timeframe)
@@ -3950,7 +4395,11 @@ class SmartNarrowingEngine:
         last_dt = datetime.date.fromisoformat(idx_ds.settled_dates[-1])
         d_30 = (last_dt - datetime.timedelta(days=30)).isoformat()
         d_90 = (last_dt - datetime.timedelta(days=90)).isoformat()
-        d_season = resolve_current_nba_season_start(idx_ds.settled_dates[-1])
+        d_season = (
+            TRAIN_CUTOFF_DATE
+            if is_oos_train
+            else resolve_current_nba_season_start(idx_ds.settled_dates[-1])
+        )
 
         # Start strictly after the first settled date so every evaluated game has prior settled games (< Game_Date_ET)
         first_valid_sb = 0
@@ -3970,9 +4419,9 @@ class SmartNarrowingEngine:
         off_w2 = bisect.bisect_left(eval_s_bits, start_w2)
         off_w3 = bisect.bisect_left(eval_s_bits, start_w3)
 
-        # Chronological Train/OOS boundary (`< d_season` on multi-season datasets, or 75%/25% fallback on 1-season test fixtures)
+        # Chronological Train/OOS boundary (`< 2026-10-01` on multi-season datasets, or 75%/25% fallback on 1-season test fixtures)
         if is_oos_train:
-            if off_w3 >= 6 and off_w3 < n_eval:
+            if off_w3 >= 6 and off_w3 <= n_eval:
                 train_end_off = off_w3
             else:
                 train_end_off = max(4, min(n_eval - 1, int(n_eval * 0.75)))
@@ -3992,18 +4441,67 @@ class SmartNarrowingEngine:
         total_groups_w1 = max(1, len(group_offsets_w1))
 
         candidates: List[Tuple[str, str, float, str, str, List[int]]] = []
-        col_spec_by_key: Dict[str, ColumnSpec] = {c.col_key: c for c in COLUMNS_94}
+        search_specs = [*COLUMNS_94, *DERIVED_COLUMNS] if idx_ds.is_differential else list(COLUMNS_94)
+        col_spec_by_key: Dict[str, ColumnSpec] = {c.col_key: c for c in (*COLUMNS_94, *DERIVED_COLUMNS)}
 
-        for c in COLUMNS_94:
+        for c in search_specs:
             if c.index in NON_PREDICTIVE_INDICES or c.kind == "blank":
                 continue
+            if idx_ds.is_differential and c.col_key in DIFFERENTIAL_EXCLUDED_COL_KEYS:
+                # Strictly exclude Spread_C_vs_B and Spread_Regime in differential modes
+                continue
             fam_key, _ = get_column_family_info(c)
-            # Include all categorical predictors (including Ruler_Sync which has kind='categorical') as exact match
             if c.kind == "categorical" or not c.has_numeric:
                 by_v = idx_ds.cat_masks.get(c.index, {})
                 c_strs = idx_ds.str_by_col[c.index]
                 t_masks = [by_v.get(c_strs[idx_ds.settled_positions[sb]], 0) for sb in eval_s_bits[:n_search]]
                 candidates.append((c.col_key, "exact", 0.0, f"{c.name} (دقیق)", fam_key, t_masks))
+            elif idx_ds.is_differential and c.col_key in DIFFERENTIAL_SIGNED_COL_KEYS:
+                # Symmetric Sign-Preserving (`sign_range`) candidates locked strictly on Train `< 2026-10-01`
+                b5_rows = idx_ds.row_sign_bins.get(c.index)
+                b5_masks = idx_ds.sign_bin_masks.get(c.index, {})
+                if b5_rows:
+                    t_masks_5 = [b5_masks.get(b5_rows[idx_ds.settled_positions[sb]], 0) for sb in eval_s_bits[:n_search]]
+                    candidates.append((c.col_key, "sign_range", 0.0, f"{c.name} (sign_range q50)", fam_key, t_masks_5))
+
+                b7_rows = idx_ds.row_sign_bins_q33.get(c.index)
+                b7_masks = idx_ds.sign_bin_masks_q33.get(c.index, {})
+                if b7_rows:
+                    t_masks_7 = [b7_masks.get(b7_rows[idx_ds.settled_positions[sb]], 0) for sb in eval_s_bits[:n_search]]
+                    candidates.append((c.col_key, "sign_range", 0.33, f"{c.name} (sign_range q33/67)", fam_key, t_masks_7))
+
+                q_info = idx_ds.sign_quantiles.get(c.index)
+                c_nums = idx_ds.num_by_col[c.index]
+                if q_info and float(q_info.get("q50") or 0.0) > 1e-6 and c.index in idx_ds.col_bounds:
+                    tol_s = round(float(q_info["q50"]) * 0.65, 4)
+                    if tol_s > 0:
+                        ex_min, ex_max = idx_ds.col_bounds[c.index]
+                        t_masks_sr: List[int] = []
+                        val_mask_cache_sr: Dict[float, int] = {}
+                        zero_m = b5_masks.get("ZERO", 0)
+                        for sb in eval_s_bits[:n_search]:
+                            nv = c_nums[idx_ds.settled_positions[sb]]
+                            if nv is None:
+                                t_masks_sr.append(0)
+                            elif abs(nv) <= 1e-9:
+                                t_masks_sr.append(zero_m)
+                            else:
+                                cached_m = val_mask_cache_sr.get(nv)
+                                if cached_m is None:
+                                    if nv < 0.0:
+                                        lo = round(max(ex_min, nv - tol_s), 4)
+                                        hi = min(-1e-7, round(nv + tol_s, 4))
+                                        if lo > hi:
+                                            lo = hi
+                                    else:
+                                        lo = max(1e-7, round(nv - tol_s, 4))
+                                        hi = round(min(ex_max, nv + tol_s), 4)
+                                        if lo > hi:
+                                            hi = lo
+                                    cached_m = idx_ds.range_bitmask(c.index, lo, hi)
+                                    val_mask_cache_sr[nv] = cached_m
+                                t_masks_sr.append(cached_m)
+                        candidates.append((c.col_key, "sign_range", tol_s, f"{c.name} (sign ±{tol_s:g})", fam_key, t_masks_sr))
             else:
                 c_nums = idx_ds.num_by_col[c.index]
                 if is_oos_train:
@@ -4064,6 +4562,10 @@ class SmartNarrowingEngine:
 
         def _diversity_bucket(ch_idxs: Sequence[int]) -> str:
             early_cols = [candidates[i][0] for i in ch_idxs[:3]]
+            if idx_ds.is_differential:
+                d_cols = [c for c in early_cols if c in DIFFERENTIAL_TEAM_PLAYER_COLS]
+                lead_ck, fk = _lead_col_and_family(ch_idxs)
+                return f"{d_cols[0] if d_cols else lead_ck}|{fk}"
             m_c = next((c for c in early_cols if c in TEAM_MATCHUP_REQUIRED_COLS), "")
             a_c = next((c for c in early_cols if c in ARENA_POLARITY_REQUIRED_COLS), "")
             _, fk = _lead_col_and_family(ch_idxs)
@@ -4291,6 +4793,7 @@ class SmartNarrowingEngine:
         req_top_k = min(3, safe_depth)
         allow_one_missing_when_short = 1 if (require_day_first and req_top_k < 3) else 0
         min_harvest_depth = req_top_k if enforce_matchup_early else 2
+        req_diff_early_count = min(2, max(1, req_top_k - (1 if require_day_first and req_top_k < 3 else 0)))
 
         beam: List[
             Tuple[List[int], float, List[int], List[Tuple[int, ...]], Optional[List[int]], Optional[List[float]]]
@@ -4328,12 +4831,19 @@ class SmartNarrowingEngine:
                     c_ch = ch + [ci]
                     if enforce_matchup_early:
                         early_set = {candidates[idx_c][0] for idx_c in c_ch[:req_top_k]}
-                        has_m = bool(early_set & TEAM_MATCHUP_REQUIRED_COLS)
-                        has_a = bool(early_set & ARENA_POLARITY_REQUIRED_COLS)
-                        missing_req = (0 if has_m else 1) + (0 if has_a else 1)
                         rem_early_slots = max(0, req_top_k - len(c_ch))
-                        if missing_req > rem_early_slots + allow_one_missing_when_short:
-                            continue
+                        if idx_ds.is_differential:
+                            # Require at least 2 team/player differential predictors in steps[:3]
+                            diff_early_cnt = len(early_set & DIFFERENTIAL_TEAM_PLAYER_COLS)
+                            missing_diff = max(0, req_diff_early_count - diff_early_cnt)
+                            if missing_diff > rem_early_slots:
+                                continue
+                        else:
+                            has_m = bool(early_set & TEAM_MATCHUP_REQUIRED_COLS)
+                            has_a = bool(early_set & ARENA_POLARITY_REQUIRED_COLS)
+                            missing_req = (0 if has_m else 1) + (0 if has_a else 1)
+                            if missing_req > rem_early_slots + allow_one_missing_when_short:
+                                continue
                     sc, a1, a2, a3, a4, pnl4, aconf, n_pools, n_skipped, n_preds, n_confs = _extend_and_score(
                         b_pools, b_skipped, ci, b_preds, b_confs
                     )
@@ -4343,8 +4853,7 @@ class SmartNarrowingEngine:
 
             nxt_all.sort(key=lambda x: (-x[0], -x[4], -x[3], -x[2], -x[5], -x[6]))
 
-            # After evaluating all 94-col candidates at first free depth on large 5-season pools,
-            # retain top 64 single-step performers + 100% of AR..AZ, Arena Polarity, and family leaders
+            # Retain top 64 single-step performers + 100% of BCD/differential/Arena Polarity & family leaders
             if _depth == start_d and n_search > 2000 and len(candidates) > 70:
                 keep_cis: set[int] = {
                     i
@@ -4352,12 +4861,13 @@ class SmartNarrowingEngine:
                     if c_tup[0] in TEAM_MATCHUP_REQUIRED_COLS
                     or c_tup[0] in ARENA_POLARITY_REQUIRED_COLS
                     or c_tup[0] == "DAY"
+                    or c_tup[0] == "Net_BCD_Total"
                 }
                 fam_kept: Dict[str, int] = {}
                 for x in nxt_all:
                     last_ci = x[7][-1]
                     fk_c = candidates[last_ci][4]
-                    if len(keep_cis) < 64 or fam_kept.get(fk_c, 0) < 4:
+                    if len(keep_cis) < 68 or fam_kept.get(fk_c, 0) < 4:
                         keep_cis.add(last_ci)
                         fam_kept[fk_c] = fam_kept.get(fk_c, 0) + 1
                 active_cands = sorted(keep_cis)
@@ -4429,7 +4939,7 @@ class SmartNarrowingEngine:
                 finalists.append((ch, item[0], item[6]))
 
         def _exact_verify_4windows(steps_out: List[Dict[str, Any]]) -> Dict[str, Any]:
-            resolved_ch = self._resolve_chain_steps(steps_out)
+            resolved_ch = self._resolve_chain_steps(steps_out, is_differential=idx_ds.is_differential)
             per_k: List[Tuple[int, float, float, str]] = []
             for k_i, sb in enumerate(eval_s_bits):
                 pos = idx_ds.settled_positions[sb]
@@ -4514,6 +5024,7 @@ class SmartNarrowingEngine:
             early_col_keys = [s["col_key"] for s in steps_out[:req_top_k]]
             matchup_cols_early = [ck for ck in early_col_keys if ck in TEAM_MATCHUP_REQUIRED_COLS]
             arena_cols_early = [ck for ck in early_col_keys if ck in ARENA_POLARITY_REQUIRED_COLS]
+            diff_cols_early = [ck for ck in early_col_keys if ck in DIFFERENTIAL_TEAM_PLAYER_COLS]
 
             lead_ck, _ = _lead_col_and_family(ch)
             lead_spec = col_spec_by_key.get(lead_ck) or col_spec_by_key[steps_out[0]["col_key"]]
@@ -4527,15 +5038,21 @@ class SmartNarrowingEngine:
                     "rank": 0,
                     "timeframe": tf,
                     "gematria_mode": tf,
+                    "is_differential": idx_ds.is_differential,
                     "steps_count": len(steps_out),
                     "lead_col_key": lead_spec.col_key,
                     "lead_col_name": lead_spec.name,
                     "lead_excel_letter": lead_spec.excel_letter,
                     "lead_family_key": fam_key,
                     "lead_family_label": fam_lbl,
-                    "has_early_matchup_and_arena": bool(matchup_cols_early and arena_cols_early),
-                    "early_matchup_cols": matchup_cols_early,
+                    "has_early_matchup_and_arena": (
+                        len(diff_cols_early) >= req_diff_early_count
+                        if idx_ds.is_differential
+                        else bool(matchup_cols_early and arena_cols_early)
+                    ),
+                    "early_matchup_cols": diff_cols_early if idx_ds.is_differential else matchup_cols_early,
                     "early_arena_cols": arena_cols_early,
+                    "early_differential_cols": diff_cols_early,
                     "train_objective_score": round(train_obj_score, 4),
                     "train_avg_confidence_pct": round(train_avg_conf, 2),
                     "is_oos_discovery": is_oos_train,
@@ -4629,6 +5146,7 @@ class SmartNarrowingEngine:
             "cached": False,
             "timeframe": tf,
             "gematria_mode": tf,
+            "is_differential": idx_ds.is_differential,
             "target_window": target_window,
             "is_oos_discovery": is_oos_train,
             "enforce_matchup_early": bool(enforce_matchup_early),
@@ -4650,3 +5168,99 @@ class SmartNarrowingEngine:
         with self._lock:
             self._optimizer_cache[cache_key] = copy.deepcopy(result_payload)
         return result_payload
+
+    def discover_and_lock_mode_chains(
+        self,
+        storage: Any,
+        mode: str,
+        *,
+        min_samples: int = 5,
+        max_steps: int = 6,
+    ) -> Dict[str, Any]:
+        """
+        Run strictly Out-of-Sample (`Train < 2026-10-01`, `Selection Bias = 0`) chain discovery for `mode`,
+        select top 3 diverse chains ranked 100% by Train objective score, lock them into isolated
+        `پایه ۱`, `کشف ۱`, `کشف ۲` slots for `mode`, and activate `<prefix>_ens_ref3_aligned`.
+        """
+        m = _clean_mode(mode)
+        spec_m = DATASET_MODE_SPECS[m]
+        pid = str(spec_m["profile_id"])
+        pq_path = storage.parquet_path(pid)
+        if not pq_path.exists():
+            raise ValueError(f"فایل داده حالت '{m}' هنوز همگام‌سازی یا بارگذاری نشده است.")
+
+        opt = self.optimize_priority_columns(
+            profile_id=pid,
+            parquet_path=pq_path,
+            conn=None,
+            tbl="",
+            min_samples=min_samples,
+            max_steps=max_steps,
+            require_day_first=False,
+            target_window="train_2022_26",
+            timeframe=m,
+            enforce_matchup_early=True,
+        )
+        chains_found = list(opt.get("chains") or [])
+        if not chains_found:
+            raise ValueError(f"هیچ زنجیره معتبری برای حالت '{m}' در بازه آموزش یافت نشد.")
+
+        chosen: List[Dict[str, Any]] = []
+        used_lead_cols: set[str] = set()
+        for c_item in chains_found:
+            lck = str(c_item.get("lead_col_key") or "")
+            if lck not in used_lead_cols:
+                chosen.append(c_item)
+                used_lead_cols.add(lck)
+                if len(chosen) >= 3:
+                    break
+        if len(chosen) < 3:
+            for c_item in chains_found:
+                if c_item not in chosen:
+                    chosen.append(c_item)
+                    if len(chosen) >= 3:
+                        break
+        while len(chosen) < 3:
+            chosen.append(chosen[-1])
+
+        slot_targets = [
+            ("base1", str(spec_m["base1_id"])),
+            ("discovery_1", str(spec_m["disc1_id"])),
+            ("discovery_2", str(spec_m["disc2_id"])),
+        ]
+        locked_summary: Dict[str, Any] = {}
+        for (slot_key, slot_id), c_item in zip(slot_targets, chosen[:3]):
+            storage.save_chain_or_activate(
+                chain_id=slot_id,
+                min_samples=min_samples,
+                steps=c_item["steps"],
+                timeframe=m,
+            )
+            locked_summary[slot_key] = {
+                "slot_id": slot_id,
+                "lead_col_key": c_item["lead_col_key"],
+                "lead_family_key": c_item["lead_family_key"],
+                "train_objective_score": c_item["train_objective_score"],
+                "train_win_rate_pct": c_item["w2_win_rate"],
+                "oos_2026_27_win_rate_pct": c_item["w3_win_rate"],
+                "oos_30d_win_rate_pct": c_item["w1_win_rate"],
+                "chain_title": c_item["chain_title"],
+                "steps": c_item["steps"],
+            }
+
+        default_ens_id = str(spec_m["default_ensemble_id"])
+        storage.save_chain_or_activate(chain_id=default_ens_id, timeframe=m)
+        self.invalidate(pid)
+
+        return {
+            "ok": True,
+            "dataset_mode": m,
+            "profile_id": pid,
+            "is_differential": bool(opt.get("is_differential")),
+            "train_cutoff_date": opt.get("train_cutoff_date"),
+            "train_games_count": opt.get("train_games_count"),
+            "oos_test_games_count": opt.get("oos_test_games_count"),
+            "active_ensemble_id": default_ens_id,
+            "locked_slots": locked_summary,
+        }
+

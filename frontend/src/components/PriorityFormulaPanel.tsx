@@ -23,6 +23,7 @@ import {
   ChainStep,
   ColumnDefaultTolerance,
   ColumnSchemaItem,
+  DATASET_MODE_META,
   FormulaConsensusPayload,
   GematriaMode,
   PriorityChain,
@@ -77,7 +78,7 @@ function formatChainOptionLabel(ch: PriorityChain): string {
 }
 
 export const PriorityFormulaPanel: React.FC<Props> = ({
-  timeframe = 'FULL_NAME',
+  timeframe = 'PLAYER_J1',
   allColumns,
   columnDefaults = {},
   chains,
@@ -105,6 +106,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   const [showSaveModal, setShowSaveModal] = useState<boolean>(false);
   const [confirmBase1Open, setConfirmBase1Open] = useState<boolean>(false);
 
+  const modeMeta = DATASET_MODE_META[timeframe];
   const isTricode = timeframe === 'TRICODE';
   const isEnsembleActive = Boolean(activeChain?.is_ensemble);
   const ensembleMeta = isEnsembleActive ? liveAuto?.ensemble ?? null : null;
@@ -133,30 +135,36 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
     return m;
   }, [allColumns]);
 
-  // Allowed predictive columns (A..CI, excluding outcome CJ..CP, blank separators, and raw date/row IDs)
+  // Allowed predictive columns (excluding Spread_C_vs_B & Spread_Regime in differential modes)
   const predictiveCols = useMemo(
     () =>
       allColumns.filter((c) => {
         if (c.kind === 'blank' || c.kind === 'date' || c.is_outcome) return false;
         if (c.col_key === 'Row' || c.col_key === 'Is_Same_Weekday') return false;
+        if (
+          modeMeta.is_differential &&
+          (c.col_key === 'Spread_C_vs_B' || c.col_key === 'Spread_Regime')
+        ) {
+          return false;
+        }
         return true;
       }),
-    [allColumns]
+    [allColumns, modeMeta.is_differential]
   );
 
   const resolveEmpiricalStepDefault = (
     colKey: string
-  ): { mode: 'exact' | 'range'; tolerance: number } => {
+  ): { mode: 'exact' | 'range' | 'sign_range'; tolerance: number } => {
     const emp = columnDefaults[colKey];
     if (emp) {
       return {
         mode: emp.mode,
-        tolerance: emp.mode === 'range' ? emp.tolerance : 0,
+        tolerance: emp.mode === 'range' || emp.mode === 'sign_range' ? emp.tolerance : 0,
       };
     }
     const meta = colMap[colKey];
     if (meta?.has_numeric) {
-      return { mode: 'range', tolerance: 1 };
+      return { mode: modeMeta.is_differential ? 'sign_range' : 'range', tolerance: 0 };
     }
     return { mode: 'exact', tolerance: 0 };
   };
@@ -198,15 +206,21 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
   };
 
   const handleChangeStepTol = async (idx: number, nextTol: number) => {
-    const next = steps.map((s, i) =>
-      i === idx
-        ? {
-            ...s,
-            tolerance: nextTol,
-            mode: (nextTol > 0 ? 'range' : 'exact') as 'exact' | 'range',
-          }
-        : s
-    );
+    const next = steps.map((s, i) => {
+      if (i !== idx) return s;
+      const emp = columnDefaults[s.col_key];
+      const nextMode: 'exact' | 'range' | 'sign_range' =
+        emp?.mode === 'sign_range' || s.mode === 'sign_range'
+          ? 'sign_range'
+          : nextTol > 0
+          ? 'range'
+          : 'exact';
+      return {
+        ...s,
+        tolerance: nextTol,
+        mode: nextMode,
+      };
+    });
     await onUpdateWorkingChain({ steps: next });
   };
 
@@ -226,11 +240,13 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
     const emp = columnDefaults[addColKey];
     const canNum = emp ? emp.has_numeric_bounds : Boolean(meta?.has_numeric);
     const t = canNum ? Math.max(0, Number(addTol) || 0) : 0;
+    const stepMode: 'exact' | 'range' | 'sign_range' =
+      emp?.mode === 'sign_range' ? 'sign_range' : t > 0 ? 'range' : 'exact';
     const next: ChainStep[] = [
       ...steps,
       {
         col_key: addColKey,
-        mode: t > 0 ? 'range' : 'exact',
+        mode: stepMode,
         tolerance: t,
         enabled: true,
       },
@@ -242,10 +258,9 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
 
   const handleConfirmSaveIntoBase1 = async () => {
     if (!activeChain || activeChain.is_ensemble || steps.length === 0) return;
-    const base1Id = isTricode ? 'nba-tricode-base-1' : 'nba-fullname-base-1';
     await onSaveChain({
-      chain_id: base1Id,
-      method_badge: isTricode ? 'NBA-TRICODE-BASE1' : 'NBA-FULLNAME-BASE1',
+      chain_id: modeMeta.base1_id,
+      method_badge: `${modeMeta.badge_prefix}-BASE1`,
       order_mode: workingOrderMode,
       min_samples: minSamples,
       max_cap: activeChain.max_cap ?? null,
@@ -253,23 +268,23 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
     });
     setConfirmBase1Open(false);
     onNotify(
-      `فرمول فعلی (${timeframe}) با موفقیت در «🔒 فرمول پایه ۱» (/app/data/priority_chains.json) قفل و عضو اول توافق مرجع ۳تایی شد.`
+      `فرمول فعلی (${timeframe}) با موفقیت در اسلات ایزوله «🔒 فرمول پایه ۱» قفل و عضو اول توافق مرجع ۳تایی شد.`
     );
   };
 
   const handleSaveIntoDiscoverySlot = async (slotNum: 1 | 2) => {
     if (!activeChain || activeChain.is_ensemble) return;
-    const slotId = isTricode ? `tricode_discovery_${slotNum}` : `fullname_discovery_${slotNum}`;
+    const slotId = slotNum === 1 ? modeMeta.disc1_id : modeMeta.disc2_id;
     await onSaveChain({
       chain_id: slotId,
-      method_badge: isTricode ? `NBA-TRICODE-DISC-${slotNum}` : `NBA-FULLNAME-DISC-${slotNum}`,
+      method_badge: `${modeMeta.badge_prefix}-DISC-${slotNum}`,
       order_mode: workingOrderMode,
       min_samples: minSamples,
       max_cap: activeChain.max_cap ?? null,
       steps,
     });
     onNotify(
-      `فرمول فعلی (${timeframe}) با موفقیت در اسلات «🧪 فرمول کشف ${slotNum}» ذخیره شد.`
+      `فرمول فعلی (${timeframe}) با موفقیت در اسلات ایزوله «🧪 فرمول کشف ${slotNum}» ذخیره شد.`
     );
   };
 
@@ -278,7 +293,7 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
     const cleanName = saveNewName.trim();
     await onSaveChain({
       name: cleanName || undefined,
-      method_badge: isTricode ? 'NBA-TRICODE-USER' : 'NBA-FULLNAME-USER',
+      method_badge: `${modeMeta.badge_prefix}-USER`,
       order_mode: workingOrderMode,
       min_samples: minSamples,
       max_cap: activeChain.max_cap ?? null,
@@ -380,11 +395,17 @@ export const PriorityFormulaPanel: React.FC<Props> = ({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1.5">
-            <Sparkles className={`h-4 w-4 ${isTricode ? 'text-indigo-600' : 'text-orange-600'}`} />
+            <Sparkles
+              className={`h-4 w-4 ${
+                modeMeta.is_differential
+                  ? 'text-emerald-600'
+                  : isTricode
+                  ? 'text-indigo-600'
+                  : 'text-orange-600'
+              }`}
+            />
             <h2 className="text-xs sm:text-sm font-extrabold text-slate-900">
-              {isTricode
-                ? 'کارنامه تک‌بازی کد ۳حرفی تیم (TRICODE · LAL/BOS) و زنجیره اولویت ۹۴ ستون'
-                : 'کارنامه تک‌بازی نام کامل تیم (FULL_NAME · Los Angeles Lakers) و زنجیره اولویت ۹۴ ستون'}
+              کارنامه تک‌بازی قیف اولویت ({modeMeta.short_fa} · {modeMeta.subtitle_fa})
             </h2>
           </div>
 

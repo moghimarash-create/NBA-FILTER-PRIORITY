@@ -92,7 +92,10 @@ def _eval_mode_game(
         tot_mem = int(ev["total_members"])
         is_3of3 = bool(ev["is_unanimous"])
     else:
-        resolved_steps = smart_engine._resolve_chain_steps(active_chain.get("steps") or [])
+        resolved_steps = smart_engine._resolve_chain_steps(
+            active_chain.get("steps") or [],
+            is_differential=idx_ds.is_differential,
+        )
         safe_min = max(1, int(active_chain.get("min_samples") or 5))
         ev = smart_engine._evaluate_day_narrowing(
             idx_ds=idx_ds,

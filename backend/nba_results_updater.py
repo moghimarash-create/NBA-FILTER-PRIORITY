@@ -33,13 +33,14 @@ from zoneinfo import ZoneInfo
 import pyarrow.parquet as pq
 
 from .asset_config import (
+    CORE_PROFILE_IDS,
     FULLNAME_PROFILE_ID,
     NBA_SCHEDULE_URL,
     NBA_SCOREBOARD_URL,
     TRICODE_PROFILE_ID,
     validate_nba_score,
 )
-from .ingestion import rows_to_parquet
+from .ingestion import normalize_nba_game_id_str, rows_to_parquet
 from .nba_astro_builder import fetch_nba_cdn_json
 from .schema import COLUMNS_94, normalize_date_str
 from .storage import StorageManager
@@ -142,7 +143,7 @@ def extract_final_nba_games_map(
             # NBA Final games (including OT) never end in a tie
             return
 
-        gid = str(g.get("gameId") or "").strip()
+        gid = normalize_nba_game_id_str(g.get("gameId"))
         est_raw = str(g.get("gameDateEst") or g.get("gameEt") or fallback_date_iso or "").strip()
         date_iso = est_raw[:10] if len(est_raw) >= 10 and est_raw[4:5] == "-" else fallback_date_iso
         if not date_iso:
@@ -345,7 +346,9 @@ class NBAResultsUpdater:
         for r_i in range(num_rows):
             row_out = [str(cols_py[c_i][r_i] or "") for c_i in range(94)]
             m_rec: Dict[str, Any] = {m: meta_py[m][r_i] for m in meta_py}
-            gid = str(m_rec.get("game_id") or "").strip()
+            gid = normalize_nba_game_id_str(m_rec.get("game_id"))
+            if gid:
+                m_rec["game_id"] = gid
             nd = str(m_rec.get("norm_date") or normalize_date_str(row_out[20], row_out[1]) or "").strip()
             a_tri = str(m_rec.get("away_tricode") or "").strip().upper()
             h_tri = str(m_rec.get("home_tricode") or "").strip().upper()
@@ -411,8 +414,9 @@ class NBAResultsUpdater:
         trigger: str = "MANUAL",
     ) -> Dict[str, Any]:
         """
-        Synchronize `gameStatus == 3` (`Final` + `OT`) NBA scores surgically across active/both
-        `FULL_NAME` and `TRICODE` Parquet datasets without modifying any of the 87 non-price columns.
+        Synchronize `gameStatus == 3` (`Final` + `OT`) NBA scores surgically across all 5 isolated
+        DatasetMode Parquet files (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`, `FULL_NAME`, `TRICODE`)
+        without modifying any of the 87 non-price columns.
         """
         with self._lock:
             dt_now = now_utc or datetime.datetime.now(datetime.timezone.utc)
@@ -424,9 +428,9 @@ class NBAResultsUpdater:
             state = self.storage.load_profiles_state()
             active_pid = profile_id or state["active_profile_id"]
 
-            # Sync both FULL_NAME and TRICODE whenever they exist on disk (plus custom profile_id if specified)
+            # Sync all 5 core modes whenever they exist on disk (plus custom profile_id if specified)
             candidate_pids: List[str] = []
-            for p_cand in (active_pid, FULLNAME_PROFILE_ID, TRICODE_PROFILE_ID):
+            for p_cand in (active_pid, *CORE_PROFILE_IDS):
                 if p_cand and p_cand not in candidate_pids and self.storage.parquet_path(p_cand).exists():
                     candidate_pids.append(p_cand)
 
@@ -555,9 +559,9 @@ class NBAResultsUpdater:
             assert self._stop_event is not None
             while not self._stop_event.is_set():
                 try:
-                    has_any = (
-                        self.storage.parquet_path(FULLNAME_PROFILE_ID).exists()
-                        or self.storage.parquet_path(TRICODE_PROFILE_ID).exists()
+                    has_any = any(
+                        self.storage.parquet_path(pid_c).exists()
+                        for pid_c in CORE_PROFILE_IDS
                     )
                     if has_any:
                         await asyncio.to_thread(self.sync_prices, trigger="AUTO_SCHEDULER")
