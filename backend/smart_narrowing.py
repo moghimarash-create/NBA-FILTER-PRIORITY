@@ -35,7 +35,6 @@ from .asset_config import (
     DatasetMode,
     is_differential_mode,
     normalize_dataset_mode,
-    normalize_gematria_mode,
 )
 from .nba_autopsy_gates import (
     ARENA_POLARITY_REQUIRED_COLS,
@@ -52,6 +51,7 @@ from .schema import (
     DERIVED_COLUMNS,
     DIFFERENTIAL_EXCLUDED_COL_KEYS,
     DIFFERENTIAL_SIGNED_COL_KEYS,
+    EXCLUDED_DISCOVERY_COLUMNS,
     KEY_GRID_COLUMNS,
     NET_BCD_TOTAL_SPEC,
     ColumnSpec,
@@ -59,9 +59,10 @@ from .schema import (
 )
 
 # Predictive column indices eligible for Walk-Forward Priority Optimization in Single-Game NBA Funnel:
-# Excludes raw dates, row IDs, blank separators (D, I, N), Is_Same_Weekday, and Group 7 outcome/score columns (88..94).
-# Column 95 (`Net_BCD_Total`) is an active first-class derived predictor in differential modes!
-NON_PREDICTIVE_INDICES = {2, 3, 4, 9, 14, 20, 21, 23} | set(range(88, 95))
+# Excludes raw dates, row IDs, blank separators (D, I, N), Is_Same_Weekday, post-hoc Step 4 columns
+# (`Astro_Power_Pct` col 86, `Astro_Power_Tier` col 87), and Group 7 outcome/score columns (88..94).
+# Column 85 (`Astro_Power_Raw`) and Column 95 (`Net_BCD_Total`) remain active first-class predictors!
+NON_PREDICTIVE_INDICES = {2, 3, 4, 9, 14, 20, 21, 23, 86, 87} | set(range(88, 95))
 
 PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
     "MONDAY": "دوشنبه (Mon)",
@@ -73,7 +74,7 @@ PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
     "SUNDAY": "یکشنبه (Sun)",
 }
 
-PRIORITY_CHAINS_SCHEMA_VERSION = 8
+PRIORITY_CHAINS_SCHEMA_VERSION = 9
 
 
 def classify_sign_bin_5(val: Optional[float], q50: float) -> str:
@@ -350,7 +351,7 @@ DEFAULT_FULLNAME_PRIORITY_CHAINS: List[Dict[str, Any]] = [
         "is_discovery_slot": False,
         "is_empty": False,
         "slot_type": "builtin",
-        "name": "فرمول پایه ۵ · فاز BCD و قدرت نجومی استادیوم (DAY ← BCD_Phase ← Polarity_Lock ← Spread ← Astro_Power)",
+        "name": "فرمول پایه ۵ · فاز BCD و قدرت نجومی خام استادیوم (DAY ← BCD_Phase ← Polarity_Lock ← Spread ← Astro_Power_Raw)",
         "method_badge": "NBA-FN-BCD-ASTRO",
         "order_mode": "priority",
         "min_samples": 5,
@@ -361,7 +362,7 @@ DEFAULT_FULLNAME_PRIORITY_CHAINS: List[Dict[str, Any]] = [
             {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
             {"col_key": "Spread_C_vs_B", "mode": "range", "tolerance": 14.56, "enabled": True},
             {"col_key": "Harmony_Ratio", "mode": "range", "tolerance": 0.08, "enabled": True},
-            {"col_key": "Astro_Power_Pct", "mode": "range", "tolerance": 8.0, "enabled": True},
+            {"col_key": "Astro_Power_Raw", "mode": "range", "tolerance": 6.68, "enabled": True},
         ],
     },
 ]
@@ -1435,7 +1436,10 @@ class SmartNarrowingEngine:
             if c.kind == "blank" or c.is_outcome:
                 continue
             fam_key, fam_lbl = get_column_family_info(c)
-            eligible = c.index not in NON_PREDICTIVE_INDICES
+            eligible = (
+                c.index not in NON_PREDICTIVE_INDICES
+                and c.col_key not in EXCLUDED_DISCOVERY_COLUMNS
+            )
             if idx_ds.is_differential and c.col_key in DIFFERENTIAL_EXCLUDED_COL_KEYS:
                 eligible = False
 
@@ -2948,7 +2952,7 @@ class SmartNarrowingEngine:
                 sp = resolve_column(raw_st["col_key"])
             except KeyError:
                 continue
-            if sp.kind == "blank":
+            if sp.kind == "blank" or sp.col_key in EXCLUDED_DISCOVERY_COLUMNS:
                 continue
             if is_differential and sp.col_key in DIFFERENTIAL_EXCLUDED_COL_KEYS:
                 # Never allow difference-of-differences Spread_C_vs_B / Spread_Regime in differential modes
@@ -4445,7 +4449,11 @@ class SmartNarrowingEngine:
         col_spec_by_key: Dict[str, ColumnSpec] = {c.col_key: c for c in (*COLUMNS_94, *DERIVED_COLUMNS)}
 
         for c in search_specs:
-            if c.index in NON_PREDICTIVE_INDICES or c.kind == "blank":
+            if (
+                c.index in NON_PREDICTIVE_INDICES
+                or c.kind == "blank"
+                or c.col_key in EXCLUDED_DISCOVERY_COLUMNS
+            ):
                 continue
             if idx_ds.is_differential and c.col_key in DIFFERENTIAL_EXCLUDED_COL_KEYS:
                 # Strictly exclude Spread_C_vs_B and Spread_Regime in differential modes

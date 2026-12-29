@@ -1717,3 +1717,188 @@ def test_5mode_isolation_leading_zeros_sign_range_idx5_and_100pct_3tier(
                 assert pg["tier_key"] in ("TIER_1", "TIER_2", "TIER_3")
                 assert 1 <= pg["fair_cents"] <= 99
                 assert pg["fair_up_cents"] + pg["fair_down_cents"] == 100
+
+
+def test_step4_excluded_discovery_columns_and_orphan_cache_cleanup(tmp_path: Path) -> None:
+    """
+    Guarantees that post-hoc Step 4 derived columns (`Astro_Power_Pct`, `Astro_Power_Tier`,
+    `Match_Score_Pct`, `Twin_Result`) NEVER enter any chain or discovery candidate in ANY of the 5 modes
+    (while `Astro_Power_Raw` remains eligible), and verifies safe orphan cache cleanup on `/app/data`.
+    """
+    import datetime as dt
+    import json
+
+    from backend.asset_config import DATASET_MODE_SPECS, DATASET_MODES
+    from backend.ingestion import rows_to_parquet
+    from backend.nba_astro_builder import NBAScheduledGameInput, build_94col_dataset_for_games
+    from backend.schema import COLUMNS_94, EXCLUDED_DISCOVERY_COLUMNS
+
+    assert EXCLUDED_DISCOVERY_COLUMNS == frozenset(
+        {"Astro_Power_Pct", "Astro_Power_Tier", "Match_Score_Pct", "Twin_Result"}
+    )
+    assert "Astro_Power_Raw" not in EXCLUDED_DISCOVERY_COLUMNS
+
+    # Build a synthetic multi-season dataset where Step 4 columns correlate 100% with Actual_Dir
+    # to prove the optimizer & discover-lock still completely ignore them across all 5 modes!
+    team_pairs = [
+        ("BOS", "LAL"),
+        ("NYK", "MIA"),
+        ("GSW", "DEN"),
+        ("DAL", "PHX"),
+        ("MIL", "CHI"),
+        ("CLE", "ATL"),
+    ]
+    games_in = []
+    for idx in range(24):
+        h_tri, a_tri = team_pairs[idx % len(team_pairs)]
+        g_date = dt.date(2025, 11, 1) + dt.timedelta(days=idx * 3) if idx < 18 else dt.date(2026, 11, 1) + dt.timedelta(days=(idx - 18) * 3)
+        start_utc = dt.datetime(g_date.year, g_date.month, g_date.day, 23, 30, tzinfo=dt.timezone.utc)
+        home_wins = (idx % 2 == 0)
+        games_in.append(
+            NBAScheduledGameInput(
+                game_id=f"0022500{700 + idx:03d}",
+                home_tricode=h_tri,
+                away_tricode=a_tri,
+                start_time_utc=start_utc,
+                game_date_et=g_date,
+                game_status=3,
+                game_status_text="Final",
+                home_score=116 if home_wins else 99,
+                away_score=101 if home_wins else 112,
+            )
+        )
+
+    base_rows, base_meta = build_94col_dataset_for_games(games_in, mode="FULL_NAME")
+    col_idx_map = {c.col_key: c.index - 1 for c in COLUMNS_94}
+
+    # Pre-seed orphan legacy files AND a protected credential file before creating app
+    (tmp_path / "priority_chains.json").write_text('{"chains": []}', encoding="utf-8")
+    (tmp_path / "saved_formulas.json").write_text("[]", encoding="utf-8")
+    (tmp_path / "legacy_single_slot.parquet").write_bytes(b"ORPHAN")
+    (tmp_path / "google_service_account.json").write_text('{"type": "service_account"}', encoding="utf-8")
+
+    app = create_app(data_dir=tmp_path)
+    storage: StorageManager = app.state.storage
+
+    # Orphan single-slot files must be cleaned while active configs, 5 chain slots, and service_account file stay intact!
+    assert not (tmp_path / "priority_chains.json").exists()
+    assert not (tmp_path / "saved_formulas.json").exists()
+    assert not (tmp_path / "legacy_single_slot.parquet").exists()
+    assert (tmp_path / "sheets_config.json").exists()
+    assert (tmp_path / "profiles.json").exists()
+    assert (tmp_path / "google_service_account.json").exists()
+    for m in DATASET_MODES:
+        assert storage.mode_chains_file(m).exists()
+
+    # Write datasets for all 5 modes with 100%-correlated poisoned Step 4 columns + differential signs
+    for m_idx, mode in enumerate(DATASET_MODES):
+        spec = DATASET_MODE_SPECS[mode]
+        m_rows = [list(r) for r in base_rows]
+        for r_i in range(1, len(m_rows)):
+            is_up = m_rows[r_i][col_idx_map["Actual_Dir"]] == "UP"
+            # Poison all 4 blacklisted Step 4 columns with perfect separation
+            m_rows[r_i][col_idx_map["Astro_Power_Pct"]] = "99.5" if is_up else "1.5"
+            m_rows[r_i][col_idx_map["Astro_Power_Tier"]] = "EXTREME" if is_up else "LOW"
+            m_rows[r_i][col_idx_map["Match_Score_Pct"]] = "98.0" if is_up else "12.0"
+            m_rows[r_i][col_idx_map["Twin_Result"]] = "WIN" if is_up else "LOSS"
+            if spec["is_differential"]:
+                sgn = 1.0 if is_up else -1.0
+                m_rows[r_i][col_idx_map["Net_Polarity"]] = f"{sgn * (5.0 + m_idx + (r_i % 3)):.2f}"
+                m_rows[r_i][col_idx_map["Channel_B_Score"]] = f"{sgn * (7.0 + m_idx):.2f}"
+                m_rows[r_i][col_idx_map["Channel_C_Score"]] = f"{sgn * (6.0 + m_idx):.2f}"
+                m_rows[r_i][col_idx_map["Channel_D_Score"]] = f"{sgn * (4.0 + m_idx):.2f}"
+                m_rows[r_i][col_idx_map["Astro_Power_Raw"]] = f"{sgn * (9.5 + m_idx):.2f}"
+        rows_to_parquet(
+            m_rows,
+            storage.parquet_path(spec["profile_id"]),
+            source_label=f"pytest:{mode}",
+            game_meta_list=base_meta,
+            dataset_mode=mode,
+        )
+
+    # Re-run orphan cleanup after all 5 active Parquets exist: none of the 5 active Parquets may be touched!
+    cleanup_res = storage.cleanup_orphan_legacy_files()
+    for mode in DATASET_MODES:
+        assert storage.parquet_path(DATASET_MODE_SPECS[mode]["profile_id"]).exists()
+    assert "priority_chains.json" in cleanup_res["removed_files"]
+    assert "saved_formulas.json" in cleanup_res["removed_files"]
+
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert set(health["excluded_discovery_columns"]) == set(EXCLUDED_DISCOVERY_COLUMNS)
+
+        # Trigger leak-free OOS discover-lock across ALL 5 modes
+        disc = client.post(
+            "/api/optimizer/discover-lock",
+            json={"mode": "ALL", "min_samples": 3, "max_steps": 5},
+        ).json()
+        assert disc["ok"] is True
+        assert set(disc["locked_modes"]) == set(DATASET_MODES)
+
+        for mode in DATASET_MODES:
+            ch_res = client.get(f"/api/priority-chains?timeframe={mode}").json()
+            assert ch_res["ok"] is True
+
+            # Astro_Power_Raw must remain eligible while blacklisted Step 4 columns are NOT eligible
+            col_defs = ch_res["column_defaults"]
+            assert col_defs["Astro_Power_Raw"]["eligible"] is True
+            assert col_defs["Astro_Power_Pct"]["eligible"] is False
+            assert col_defs["Astro_Power_Tier"]["eligible"] is False
+            assert "Match_Score_Pct" not in col_defs
+            assert "Twin_Result" not in col_defs
+
+            # Every chain in every mode (built-in, Base 1, Discovery 1 & 2, custom) must have ZERO Step 4 columns
+            for ch in ch_res["chains"]:
+                step_cols = {s["col_key"] for s in (ch.get("steps") or [])}
+                assert step_cols.isdisjoint(EXCLUDED_DISCOVERY_COLUMNS), (
+                    f"Blacklisted Step 4 column leaked into {mode} chain {ch['id']}: {step_cols & EXCLUDED_DISCOVERY_COLUMNS}"
+                )
+
+            # Direct optimizer endpoint must also return 0 blacklisted Step 4 columns
+            opt = client.post(
+                "/api/optimizer/optimize",
+                json={"timeframe": mode, "min_samples": 3, "max_steps": 5, "target_window": "oos_train"},
+            ).json()
+            assert opt["ok"] is True
+            assert len(opt.get("chains") or []) >= 1
+            for alt in opt.get("chains") or []:
+                alt_cols = {s["col_key"] for s in alt.get("steps") or []}
+                assert alt_cols.isdisjoint(EXCLUDED_DISCOVERY_COLUMNS)
+
+            # Attempting to manually save any blacklisted Step 4 column must be rejected with HTTP 400
+            for bad_col in EXCLUDED_DISCOVERY_COLUMNS:
+                bad_resp = client.post(
+                    "/api/priority-chains",
+                    json={
+                        "timeframe": mode,
+                        "name": f"Bad {bad_col}",
+                        "steps": [{"col_key": bad_col, "mode": "exact", "tolerance": 0, "enabled": True}],
+                    },
+                )
+                assert bad_resp.status_code == 400
+
+        # Saving Astro_Power_Raw must still succeed cleanly
+        ok_raw = client.post(
+            "/api/priority-chains",
+            json={
+                "timeframe": "SCENARIO_C",
+                "name": "Valid Astro_Power_Raw",
+                "steps": [{"col_key": "Astro_Power_Raw", "mode": "sign_range", "tolerance": 0, "enabled": True}],
+            },
+        )
+        assert ok_raw.status_code == 200 and ok_raw.json()["ok"] is True
+
+        # If an older persisted JSON on disk had Astro_Power_Pct, loading chains strips it automatically
+        sc_file = storage.mode_chains_file("SCENARIO_C")
+        sc_disk = json.loads(sc_file.read_text(encoding="utf-8"))
+        sc_disk["schema_version"] = 8
+        sc_disk["chains"][0]["is_custom_base1"] = True
+        sc_disk["chains"][0]["steps"] = [
+            {"col_key": "Astro_Power_Pct", "mode": "range", "tolerance": 2.5, "enabled": True},
+            {"col_key": "Net_BCD_Total", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+        ]
+        sc_file.write_text(json.dumps(sc_disk), encoding="utf-8")
+        reloaded = storage.load_chains_state("SCENARIO_C")
+        for ch in reloaded["chains"]:
+            assert {s["col_key"] for s in (ch.get("steps") or [])}.isdisjoint(EXCLUDED_DISCOVERY_COLUMNS)
+

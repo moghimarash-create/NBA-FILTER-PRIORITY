@@ -1230,10 +1230,6 @@ export const App: React.FC = () => {
             <DailyReportTab
               fullnameChainId={activeChainIdByTf.FULL_NAME}
               tricodeChainId={activeChainIdByTf.TRICODE}
-              onGatesConfigChanged={() => {
-                refreshAuto();
-                refreshWeekly();
-              }}
               onJumpToTargetDate={(mode, dt) => {
                 handleSwitchTimeframe(mode, dt).then(() => {
                   setActiveTab('auto');

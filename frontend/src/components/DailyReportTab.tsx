@@ -11,7 +11,6 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
-  SlidersHorizontal,
   Trophy,
 } from 'lucide-react';
 import { api } from '../api';
@@ -21,14 +20,12 @@ import {
   ComboSimulatorModeResult,
   GematriaMode,
   NBATeamAuditItem,
-  SignalGatesConfig,
 } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
 
 interface Props {
   fullnameChainId?: string;
   tricodeChainId?: string;
-  onGatesConfigChanged?: () => void;
   onJumpToTargetDate: (mode: GematriaMode, date: string) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
@@ -38,21 +35,11 @@ type ComboSimTab = 'FULL_NAME' | 'TRICODE' | 'DUAL_3OF3';
 export const DailyReportTab: React.FC<Props> = ({
   fullnameChainId,
   tricodeChainId,
-  onGatesConfigChanged,
   onJumpToTargetDate,
   onNotify,
 }) => {
   const [windowKey, setWindowKey] = useState<string>('all');
   const [report, setReport] = useState<AnalyticsReportResponse | null>(null);
-  const [gatesCfg, setGatesCfg] = useState<SignalGatesConfig>({
-    quality_gate_enabled: true,
-    require_3of3: true,
-    min_purity_pct: 62,
-    mismatch_veto_enabled: true,
-    mismatch_min_team_games: 5,
-    mismatch_threshold_pct: 20,
-  });
-  const [savingGates, setSavingGates] = useState<boolean>(false);
   const [autopsyRegimeMode, setAutopsyRegimeMode] = useState<'TRICODE' | 'FULL_NAME'>('TRICODE');
   const [fallbackTeams, setFallbackTeams] = useState<NBATeamAuditItem[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
@@ -72,9 +59,6 @@ export const DailyReportTab: React.FC<Props> = ({
         api.getNBATeams().catch(() => ({ ok: true, count: 0, teams: [] })),
       ]);
       setReport(rep);
-      if (rep.gates_config) {
-        setGatesCfg(rep.gates_config);
-      }
       if (teamsRes.teams && teamsRes.teams.length > 0) {
         setFallbackTeams(teamsRes.teams);
       }
@@ -91,27 +75,6 @@ export const DailyReportTab: React.FC<Props> = ({
   useEffect(() => {
     fetchReport();
   }, [fetchReport]);
-
-  const handlePatchGates = async (patch: Partial<SignalGatesConfig>) => {
-    const nextOptimistic = { ...gatesCfg, ...patch };
-    setGatesCfg(nextOptimistic);
-    setSavingGates(true);
-    try {
-      const res = await api.saveGatesConfig(patch);
-      if (res.gates_config) {
-        setGatesCfg(res.gates_config);
-      }
-      await fetchReport();
-      if (onGatesConfigChanged) {
-        onGatesConfigChanged();
-      }
-      onNotify('تنظیمات گیت هوشمند NO_TRADE و وتوی MISMATCH_VETO ذخیره و در تمام تب‌ها اعمال شد.');
-    } catch (err: unknown) {
-      onNotify(err instanceof Error ? err.message : 'خطا در ذخیره تنظیمات گیت NO_TRADE', true);
-    } finally {
-      setSavingGates(false);
-    }
-  };
 
   const handleDownloadReportXlsx = async () => {
     setDownloading(true);
@@ -357,106 +320,12 @@ export const DailyReportTab: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Interactive Smart NO_TRADE & PreGame_WinPct_Diff MISMATCH_VETO Configuration Strip */}
         <div
           data-testid="signal-gates-config-bar"
-          className="rounded-lg border border-emerald-300 bg-emerald-50/55 px-3 py-2 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+          className="rounded-lg border border-emerald-300 bg-emerald-50/55 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950 font-bold"
         >
-          <div className="flex items-center gap-1.5 font-extrabold text-emerald-950">
-            <SlidersHorizontal className="h-3.5 w-3.5 text-emerald-700" />
-            <span>تنظیمات زنده گیت هوشمند NO_TRADE و وتوی قدرت فصل (بدون دست زدن به ۹۴ ستون A..CP):</span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <label className="inline-flex items-center gap-1 font-bold text-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                data-testid="chk-gate-quality-enabled"
-                checked={gatesCfg.quality_gate_enabled}
-                disabled={savingGates}
-                onChange={(e) => handlePatchGates({ quality_gate_enabled: e.target.checked })}
-                className="accent-emerald-700"
-              />
-              <span>گیت کیفیت NO_TRADE</span>
-            </label>
-
-            <label className="inline-flex items-center gap-1 font-bold text-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                data-testid="chk-gate-require-3of3"
-                checked={gatesCfg.require_3of3}
-                disabled={savingGates || !gatesCfg.quality_gate_enabled}
-                onChange={(e) => handlePatchGates({ require_3of3: e.target.checked })}
-                className="accent-emerald-700"
-              />
-              <span>فیلتر ۲/۳ ضعیف</span>
-            </label>
-
-            <div className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-white px-2 py-0.5">
-              <span className="text-[11px] text-slate-600 font-semibold">حداقل خلوص همزاد:</span>
-              <select
-                data-testid="sel-gate-min-purity"
-                value={gatesCfg.min_purity_pct}
-                disabled={savingGates || !gatesCfg.quality_gate_enabled}
-                onChange={(e) => handlePatchGates({ min_purity_pct: Number(e.target.value) })}
-                className="font-mono font-extrabold text-emerald-800 bg-transparent focus:outline-none"
-              >
-                {[55, 60, 62, 65, 70].map((v) => (
-                  <option key={v} value={v}>
-                    {v}%{v === 62 ? ' ★' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <span className="text-slate-300">|</span>
-
-            <label className="inline-flex items-center gap-1 font-extrabold text-rose-900 cursor-pointer">
-              <input
-                type="checkbox"
-                data-testid="chk-gate-mismatch-enabled"
-                checked={gatesCfg.mismatch_veto_enabled}
-                disabled={savingGates}
-                onChange={(e) => handlePatchGates({ mismatch_veto_enabled: e.target.checked })}
-                className="accent-rose-700"
-              />
-              <span>وتوی MISMATCH_VETO</span>
-            </label>
-
-            <div className="inline-flex items-center gap-1 rounded border border-rose-300 bg-white px-2 py-0.5">
-              <span className="text-[11px] text-slate-600 font-semibold">آستانه |ΔWin%|:</span>
-              <select
-                data-testid="sel-gate-mismatch-threshold"
-                value={gatesCfg.mismatch_threshold_pct}
-                disabled={savingGates || !gatesCfg.mismatch_veto_enabled}
-                onChange={(e) => handlePatchGates({ mismatch_threshold_pct: Number(e.target.value) })}
-                className="font-mono font-extrabold text-rose-800 bg-transparent focus:outline-none"
-              >
-                {[15, 20, 25, 30].map((v) => (
-                  <option key={v} value={v}>
-                    ≥{v}%{v === 20 ? ' ★' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5">
-              <span className="text-[11px] text-slate-600 font-semibold">حداقل بازی فصل:</span>
-              <select
-                data-testid="sel-gate-mismatch-mingames"
-                value={gatesCfg.mismatch_min_team_games}
-                disabled={savingGates || !gatesCfg.mismatch_veto_enabled}
-                onChange={(e) => handlePatchGates({ mismatch_min_team_games: Number(e.target.value) })}
-                className="font-mono font-extrabold text-slate-800 bg-transparent focus:outline-none"
-              >
-                {[5, 8, 10].map((v) => (
-                  <option key={v} value={v}>
-                    {v} بازی
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+          <span>✅ سیاست پوشش قطعی ۱۰۰.۰٪ بازی‌ها قفل است (NO_TRADE = 0 در تمام پنجره‌ها و بازی‌های PENDING)</span>
+          <span className="font-mono text-[11px] text-emerald-800">3/3 vs 2/3 = Analytical Metadata Only</span>
         </div>
       </section>
 

@@ -30,7 +30,6 @@ from .asset_config import (
     DECISION_ENGINE_MODES,
     DECISION_ENGINE_SPECS,
     DEFAULT_DATASET_MODE,
-    DEFAULT_DECISION_ENGINE_MODE,
     EXPORT_XLSX_FILENAME,
     FULLNAME_PROFILE_ID,
     GEMATRIA_MODES,
@@ -44,7 +43,6 @@ from .asset_config import (
     TRICODE_PROFILE_ID,
     mode_to_profile_id,
     normalize_dataset_mode,
-    normalize_decision_engine_mode,
     normalize_gematria_mode,
     profile_id_to_mode,
 )
@@ -70,6 +68,7 @@ from .schema import (
     CORE_3X3_COLUMNS,
     DERIVED_COLUMNS,
     DRAWER_TITLES,
+    EXCLUDED_DISCOVERY_COLUMNS,
     GROUP_TITLES,
     KEY_GRID_COLUMNS,
 )
@@ -471,21 +470,6 @@ class WorkbenchQueryRequest(BaseModel):
     consensus_sizing_enabled: bool = True
 
 
-class ScannerRequest(BaseModel):
-    profile_id: Optional[str] = None
-    target_date: Optional[str] = None
-    target_game_id: Optional[str] = None
-    min_win_rate: float = 80.0
-    min_samples: int = 5
-    max_combo_size: int = 3
-    walk_forward: bool = True
-    daily_only: bool = True
-    direction_filter: str = "ALL"
-    limit: int = 60
-    timeframe: str = "FULL_NAME"
-    gematria_mode: Optional[str] = None
-
-
 class ProfileCreateRequest(BaseModel):
     profile_id: Optional[str] = None
     name: str
@@ -499,25 +483,6 @@ class ProfileCreateRequest(BaseModel):
 
 class ProfileActivateRequest(BaseModel):
     profile_id: str
-
-
-class FormulaCreateRequest(BaseModel):
-    name: str
-    description: str = ""
-    expected_dir: Optional[str] = None
-    filters: List[FilterStepModel]
-
-
-class FormulaUpdateRequest(BaseModel):
-    name: Optional[str] = None
-    description: Optional[str] = None
-    enabled: Optional[bool] = None
-    expected_dir: Optional[str] = None
-    filters: Optional[List[FilterStepModel]] = None
-
-
-class FormulaReorderRequest(BaseModel):
-    ordered_ids: List[str]
 
 
 class PriceSyncRequest(BaseModel):
@@ -1021,6 +986,8 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "decision_engine_mode": storage.load_decision_engine_mode(),
             "train_cutoff_date": TRAIN_CUTOFF_DATE,
             "no_trade_policy": "ZERO_NO_TRADE_100PCT_COVERAGE",
+            "excluded_discovery_columns": sorted(EXCLUDED_DISCOVERY_COLUMNS),
+            "orphan_cleanup": storage.last_orphan_cleanup,
             "version": __version__,
             "architecture": "100% Database-Driven · 5-Mode Symmetric Priority Funnel + IDX_5_FORM Hybrid · Zero NO_TRADE",
             "duckdb_version": duckdb.__version__,
@@ -1304,6 +1271,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "columns_count": len(COLUMNS_94),
             "derived_columns_count": len(DERIVED_COLUMNS),
             "train_cutoff_date": TRAIN_CUTOFF_DATE,
+            "excluded_discovery_columns": sorted(EXCLUDED_DISCOVERY_COLUMNS),
             "dataset_modes": list(DATASET_MODE_SPECS.values()),
             "decision_engine_modes": list(DECISION_ENGINE_SPECS.values()),
             "groups": [{"id": gid, "title": title} for gid, title in GROUP_TITLES.items()],
@@ -1401,61 +1369,6 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         return {"ok": True, **state}
 
-    @app.post("/api/datasets/{profile_id}/sync")
-    def api_sync_dataset(profile_id: str) -> Dict[str, Any]:
-        try:
-            prof = storage.get_profile(profile_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
-
-        if prof["id"] in CORE_PROFILE_IDS:
-            m_core = profile_id_to_mode(prof["id"])
-            try:
-                single = _sync_5modes_from_sheets(
-                    target_modes=[m_core],
-                    strict_all_requested=True,
-                    reconcile_nba_cdn=True,
-                )
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
-            return {
-                "ok": True,
-                "message": single["message"],
-                "summary": single["per_mode_summaries"].get(m_core),
-                "audit": single["per_mode_audits"].get(m_core),
-                "per_mode_audits": single["per_mode_audits"],
-                "sheets_config": single["sheets_config"],
-                "profile": storage.get_profile(prof["id"]),
-            }
-
-        if not str(prof.get("spreadsheet_url") or "").strip():
-            raise HTTPException(
-                status_code=400,
-                detail="آدرس Google Sheet تنظیم نشده است؛ از پنجره «تنظیمات شیت‌ها» یا «آپلود اکسل ۹۴/۱۱۳ ستونی» استفاده کنید.",
-            )
-
-        try:
-            raw_rows, auth_mode = fetch_google_sheet_readonly(
-                spreadsheet_url_or_id=prof["spreadsheet_url"],
-                sheet_tab=prof["sheet_tab"],
-                gid=prof.get("gid"),
-            )
-            pq_path = storage.parquet_path(prof["id"])
-            summary = rows_to_parquet(raw_rows, pq_path, source_label=f"gsheet:{auth_mode}")
-            storage.update_profile_sync_meta(prof["id"], f"gsheet:{auth_mode}")
-            _invalidate_profile_caches(prof["id"])
-            audit = engine.get_dataset_audit(prof["id"], pq_path)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-        return {
-            "ok": True,
-            "message": f"همگام‌سازی Read-Only از تب '{prof['sheet_tab']}' با موفقیت در Parquet ذخیره شد.",
-            "summary": summary,
-            "audit": audit,
-            "profile": storage.get_profile(prof["id"]),
-        }
-
     @app.post("/api/datasets/{profile_id}/upload")
     async def api_upload_dataset(
         profile_id: str,
@@ -1506,7 +1419,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "profile": storage.get_profile(prof["id"]),
         }
 
-    # ---- Audit & Workbench Metadata ----
+    # ---- Audit Metadata ----
     @app.get("/api/audit")
     def api_audit(
         profile_id: Optional[str] = Query(default=None),
@@ -1516,151 +1429,11 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         audit = engine.get_dataset_audit(prof["id"], pq_path)
         return {"ok": True, "profile": prof, "audit": audit}
 
-    @app.get("/api/workbench/columns")
-    def api_workbench_columns(
-        profile_id: Optional[str] = Query(default=None),
-        target_date: Optional[str] = Query(default=None),
-        target_game_id: Optional[str] = Query(default=None),
-        timeframe: Optional[str] = Query(default=None),
-    ) -> Dict[str, Any]:
-        prof, pq_path = _resolve_active_parquet(profile_id, timeframe=timeframe)
-        res = engine.get_columns_workbench(
-            profile_id=prof["id"],
-            parquet_path=pq_path,
-            target_date=target_date,
-            daily_only=True,
-            target_game_id=target_game_id,
-        )
-        return {"ok": True, "profile": prof, **res}
-
-    # ---- Core Filter Query (Funnel + 4 KPIs + Target Game Verdict + Grid) ----
-    @app.post("/api/workbench/query")
-    def api_workbench_query(payload: WorkbenchQueryRequest) -> Dict[str, Any]:
-        mode = _eff_mode(payload.timeframe, payload.gematria_mode)
-        prof, pq_path = _resolve_active_parquet(payload.profile_id, timeframe=mode)
-        try:
-            res = engine.query_workbench(
-                profile_id=prof["id"],
-                parquet_path=pq_path,
-                filters=[f.model_dump() for f in payload.filters],
-                target_date=payload.target_date,
-                walk_forward=payload.walk_forward,
-                daily_only=True,
-                include_pending_in_grid=payload.include_pending_in_grid,
-                page=payload.page,
-                page_size=payload.page_size,
-                sort_by=payload.sort_by,
-                sort_dir=payload.sort_dir,
-                search_text=payload.search_text,
-                full_columns=payload.full_columns,
-                target_game_id=payload.target_game_id,
-            )
-        except KeyError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "profile_id": prof["id"], "gematria_mode": mode, **res}
-
-    @app.get("/api/workbench/query")
-    def api_workbench_query_get(q: str = Query(default="{}")) -> Dict[str, Any]:
-        try:
-            parsed = WorkbenchQueryRequest(**json.loads(q))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid query payload: {exc}")
-        return api_workbench_query(parsed)
-
-    # ---- Auto-Rule Scanner 80%+ ----
-    @app.post("/api/scanner/scan")
-    def api_scanner_scan(payload: ScannerRequest) -> Dict[str, Any]:
-        mode = _eff_mode(payload.timeframe, payload.gematria_mode)
-        prof, pq_path = _resolve_active_parquet(payload.profile_id, timeframe=mode)
-        res = engine.scan_target_rules(
-            profile_id=prof["id"],
-            parquet_path=pq_path,
-            target_date=payload.target_date,
-            min_win_rate=payload.min_win_rate,
-            min_samples=payload.min_samples,
-            max_combo_size=payload.max_combo_size,
-            walk_forward=payload.walk_forward,
-            daily_only=True,
-            direction_filter=payload.direction_filter,
-            limit=payload.limit,
-            target_game_id=payload.target_game_id,
-        )
-        return {"ok": True, "profile_id": prof["id"], "gematria_mode": mode, **res}
-
-    @app.get("/api/scanner/scan")
-    def api_scanner_scan_get(q: str = Query(default="{}")) -> Dict[str, Any]:
-        try:
-            parsed = ScannerRequest(**json.loads(q))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid scanner payload: {exc}")
-        return api_scanner_scan(parsed)
-
-    # ---- Priority Formula Bank & Upcoming PENDING NBA Games Radar ----
-    @app.get("/api/formulas")
-    def api_get_formulas_and_radar(
-        profile_id: Optional[str] = Query(default=None),
-        timeframe: Optional[str] = Query(default=None),
-        walk_forward: bool = Query(default=False),
-        target_date: Optional[str] = Query(default=None),
-    ) -> Dict[str, Any]:
-        prof, pq_path = _resolve_active_parquet(profile_id, timeframe=timeframe)
-        formulas = storage.load_formulas()
-        res = engine.evaluate_formulas_and_radar(
-            profile_id=prof["id"],
-            parquet_path=pq_path,
-            formulas=formulas,
-            walk_forward=walk_forward,
-            target_date=target_date,
-            daily_only=True,
-        )
-        return {"ok": True, "profile_id": prof["id"], **res}
-
-    @app.post("/api/formulas")
-    def api_create_formula(payload: FormulaCreateRequest) -> Dict[str, Any]:
-        if not payload.filters:
-            raise HTTPException(status_code=400, detail="حداقل یک فیلتر فعال برای ذخیره فرمول لازم است.")
-        created = storage.add_formula(
-            name=payload.name,
-            description=payload.description,
-            expected_dir=payload.expected_dir,
-            filters=[f.model_dump() for f in payload.filters],
-        )
-        return {"ok": True, "formula": created}
-
-    @app.put("/api/formulas/reorder")
-    def api_reorder_formulas(payload: FormulaReorderRequest) -> Dict[str, Any]:
-        formulas = storage.reorder_formulas(payload.ordered_ids)
-        return {"ok": True, "formulas": formulas}
-
-    @app.post("/api/formulas/reset-defaults")
-    def api_reset_default_formulas() -> Dict[str, Any]:
-        formulas = storage.reset_default_formulas()
-        return {"ok": True, "formulas": formulas}
-
-    @app.put("/api/formulas/{formula_id}")
-    def api_update_formula(formula_id: str, payload: FormulaUpdateRequest) -> Dict[str, Any]:
-        patch = payload.model_dump(exclude_unset=True)
-        if "filters" in patch and patch["filters"] is not None:
-            patch["filters"] = [
-                f.model_dump() if hasattr(f, "model_dump") else f for f in patch["filters"]
-            ]
-        try:
-            updated = storage.update_formula(formula_id, patch)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
-        return {"ok": True, "formula": updated}
-
-    @app.delete("/api/formulas/{formula_id}")
-    def api_delete_formula(formula_id: str) -> Dict[str, Any]:
-        formulas = storage.delete_formula(formula_id)
-        return {"ok": True, "formulas": formulas}
-
-    # ---- 4-Sheet Excel (.xlsx) Export (Kalshi-Free NBA 94-Column Export) ----
+    # ---- 3-Sheet Excel (.xlsx) Export (Kalshi-Free NBA 94-Column Export) ----
     @app.post("/api/export/xlsx")
     def api_export_xlsx(payload: WorkbenchQueryRequest) -> Response:
         mode = _eff_mode(payload.timeframe, payload.gematria_mode)
         prof, pq_path = _resolve_active_parquet(payload.profile_id, timeframe=mode)
-        formulas = storage.load_formulas()
         dumped_filters = [f.model_dump() for f in payload.filters]
 
         chains_state = storage.load_chains_state(timeframe=mode)
@@ -1720,7 +1493,6 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             profile=prof,
             parquet_path=pq_path,
             filters=dumped_filters,
-            formulas=formulas,
             target_date=payload.target_date,
             walk_forward=payload.walk_forward,
             daily_only=True,
@@ -1742,7 +1514,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Invalid export payload: {exc}")
         return api_export_xlsx(parsed)
 
-    # ---- Smart Priority Chains (`FULL_NAME` vs `TRICODE`), 94-Col AutoFilter, Manual, Auto, Schedule & Optimizer ----
+    # ---- Smart Priority Chains (5 Isolated Modes), 94-Col AutoFilter, Manual, Auto, Schedule & Optimizer ----
     def _build_chains_response(timeframe: str, profile_id: Optional[str] = None) -> Dict[str, Any]:
         mode = normalize_gematria_mode(timeframe)
         st = storage.load_chains_state(timeframe=mode)
@@ -1793,7 +1565,6 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return target_ch, None
 
     @app.get("/api/priority-chains")
-    @app.get("/api/chains")
     def api_get_priority_chains(
         timeframe: str = Query(default=DEFAULT_DATASET_MODE),
         gematria_mode: Optional[str] = Query(default=None),
@@ -1803,7 +1574,6 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return _build_chains_response(timeframe=mode, profile_id=profile_id)
 
     @app.post("/api/priority-chains")
-    @app.post("/api/chains")
     def api_save_priority_chain(payload: ChainSaveRequest) -> Dict[str, Any]:
         mode = _eff_mode(payload.timeframe, payload.gematria_mode)
         steps_dumped = [s.model_dump() for s in payload.steps] if payload.steps is not None else None
@@ -1841,7 +1611,6 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return {"ok": True, "column_defaults": col_defaults, **state}
 
     @app.put("/api/priority-chains")
-    @app.put("/api/chains")
     def api_put_priority_chain_root(payload: ChainSaveRequest) -> Dict[str, Any]:
         from .smart_narrowing import ALL_BUILTIN_CHAIN_IDS, ALL_ENSEMBLE_CHAIN_IDS
 
@@ -1856,7 +1625,6 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return api_save_priority_chain(payload)
 
     @app.put("/api/priority-chains/{chain_id}")
-    @app.put("/api/chains/{chain_id}")
     def api_put_priority_chain_by_id(
         chain_id: str,
         payload: Optional[ChainSaveRequest] = None,
@@ -1873,7 +1641,6 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         return api_save_priority_chain(eff_payload)
 
     @app.delete("/api/priority-chains/{chain_id}")
-    @app.delete("/api/chains/{chain_id}")
     def api_delete_priority_chain_by_id(
         chain_id: str,
         timeframe: str = Query(default=DEFAULT_DATASET_MODE),
@@ -1883,7 +1650,6 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         )
 
     @app.get("/api/priority-chains/consensus")
-    @app.get("/api/chains/consensus")
     def api_get_formula_consensus(
         timeframe: str = Query(default=DEFAULT_DATASET_MODE),
         gematria_mode: Optional[str] = Query(default=None),

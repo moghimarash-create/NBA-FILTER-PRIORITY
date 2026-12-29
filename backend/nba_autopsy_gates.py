@@ -62,7 +62,6 @@ DIFFERENTIAL_TEAM_PLAYER_COLS: frozenset[str] = frozenset(
         "Fast5_Polarity",
         "Outer5_Polarity",
         "Fast_Outer_Sync",
-        "Astro_Power_Tier",
     }
 )
 

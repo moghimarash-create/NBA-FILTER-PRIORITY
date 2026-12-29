@@ -16,30 +16,22 @@ from __future__ import annotations
 import bisect
 import datetime as dt
 import json
-import math
-import os
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 import pytz
 import swisseph as swe
 
 from .asset_config import (
-    FULLNAME_PROFILE_ID,
-    NBA_SCHEDULE_URL,
-    NBA_SCOREBOARD_URL,
-    TRICODE_PROFILE_ID,
     GematriaMode,
-    mode_to_profile_id,
     normalize_gematria_mode,
     validate_nba_score,
 )
 from .nba_arenas_config import (
-    NBA_TEAMS_BY_TRICODE,
     ResolvedGameVenue,
     resolve_game_venue,
     resolve_nba_team,
@@ -1321,190 +1313,3 @@ def build_94col_dataset_for_games(
         )
 
     return rows_out, meta_out
-
-
-def parse_nba_cdn_schedule_games(
-    schedule_payload: Mapping[str, Any],
-    scoreboard_payload: Optional[Mapping[str, Any]] = None,
-    *,
-    include_preseason: bool = False,
-    venue_overrides: Optional[Mapping[str, Mapping[str, Any]]] = None,
-) -> Tuple[str, List[NBAScheduledGameInput]]:
-    """
-    Parse official `scheduleLeagueV2_1.json` (overlaid with live `todaysScoreboard_00.json` Final scores)
-    into clean `NBAScheduledGameInput` items for all official 30-team NBA games (`002*`, `004*`, `005*`, `006*`).
-    """
-    ls = schedule_payload.get("leagueSchedule") or {}
-    season_year = str(ls.get("seasonYear") or "NBA-Season").strip()
-
-    live_by_id: Dict[str, Mapping[str, Any]] = {}
-    if scoreboard_payload:
-        sb = scoreboard_payload.get("scoreboard") or {}
-        for sg in sb.get("games") or []:
-            gid_s = str(sg.get("gameId") or "").strip()
-            if gid_s:
-                live_by_id[gid_s] = sg
-
-    seen_ids: set[str] = set()
-    games_out: List[NBAScheduledGameInput] = []
-
-    for gd in ls.get("gameDates") or []:
-        for raw_g in gd.get("games") or []:
-            gid = str(raw_g.get("gameId") or "").strip()
-            if not gid or gid in seen_ids:
-                continue
-            prefix = gid[:3]
-            if prefix == "003":  # Skip All-Star exhibition games
-                continue
-            if prefix == "001" and not include_preseason:
-                continue
-
-            ht = raw_g.get("homeTeam") or {}
-            at = raw_g.get("awayTeam") or {}
-            h_tri = str(ht.get("teamTricode") or "").strip().upper()
-            a_tri = str(at.get("teamTricode") or "").strip().upper()
-            if h_tri not in NBA_TEAMS_BY_TRICODE or a_tri not in NBA_TEAMS_BY_TRICODE:
-                continue
-
-            if str(raw_g.get("postponedStatus") or "N").strip().upper() == "Y" and int(raw_g.get("gameStatus") or 1) != 3:
-                continue
-
-            utc_raw = str(raw_g.get("gameDateTimeUTC") or "").strip()
-            if not utc_raw:
-                continue
-            iso_utc = utc_raw[:-1] + "+00:00" if utc_raw.endswith(("Z", "z")) else utc_raw
-            try:
-                start_utc = dt.datetime.fromisoformat(iso_utc).astimezone(dt.timezone.utc)
-            except ValueError:
-                continue
-
-            est_raw = str(raw_g.get("gameDateEst") or "").strip()
-            et_date: Optional[dt.date] = None
-            if len(est_raw) >= 10:
-                try:
-                    et_date = dt.date.fromisoformat(est_raw[:10])
-                except ValueError:
-                    et_date = None
-            if et_date is None:
-                et_date = start_utc.astimezone(NY_TZ).date()
-
-            status_num = int(raw_g.get("gameStatus") or 1)
-            status_txt = str(raw_g.get("gameStatusText") or "").strip()
-            h_score = ht.get("score")
-            a_score = at.get("score")
-
-            # Overlay fresher status / Final OT scores from todaysScoreboard_00.json if available
-            live_g = live_by_id.get(gid)
-            if live_g:
-                l_status = int(live_g.get("gameStatus") or status_num)
-                if l_status >= status_num:
-                    status_num = l_status
-                    status_txt = str(live_g.get("gameStatusText") or status_txt).strip()
-                    l_ht = live_g.get("homeTeam") or {}
-                    l_at = live_g.get("awayTeam") or {}
-                    if l_ht.get("score") is not None:
-                        h_score = l_ht.get("score")
-                    if l_at.get("score") is not None:
-                        a_score = l_at.get("score")
-
-            h_sc_int = int(h_score) if (status_num == 3 and h_score is not None) else None
-            a_sc_int = int(a_score) if (status_num == 3 and a_score is not None) else None
-
-            seen_ids.add(gid)
-            games_out.append(
-                NBAScheduledGameInput(
-                    game_id=gid,
-                    home_tricode=h_tri,
-                    away_tricode=a_tri,
-                    start_time_utc=start_utc,
-                    game_date_et=et_date,
-                    game_status=status_num,
-                    game_status_text=status_txt,
-                    home_score=h_sc_int,
-                    away_score=a_sc_int,
-                    is_neutral=bool(raw_g.get("isNeutral", False)),
-                    arena_name=str(raw_g.get("arenaName") or "").strip() or None,
-                    arena_city=str(raw_g.get("arenaCity") or "").strip() or None,
-                    arena_state=str(raw_g.get("arenaState") or "").strip() or None,
-                    venue_override=(venue_overrides or {}).get(gid),
-                )
-            )
-
-    return season_year, games_out
-
-
-def sync_nba_season_both_modes(
-    storage: Any,
-    engine: Any = None,
-    smart_engine: Any = None,
-    *,
-    schedule_fetcher: Optional[Callable[[], Dict[str, Any]]] = None,
-    scoreboard_fetcher: Optional[Callable[[], Dict[str, Any]]] = None,
-    include_preseason: bool = False,
-    venue_overrides: Optional[Mapping[str, Mapping[str, Any]]] = None,
-) -> Dict[str, Any]:
-    """
-    Fetch official NBA season schedule & live scoreboard from `cdn.nba.com` and build/write BOTH
-    94-column Parquet datasets (`nba_fullname.parquet` & `nba_tricode.parquet`) atomically on `/app/data`.
-    """
-    from .ingestion import rows_to_parquet
-
-    sched_payload = (
-        schedule_fetcher()
-        if schedule_fetcher is not None
-        else fetch_nba_cdn_json(NBA_SCHEDULE_URL, timeout=40.0)
-    )
-    try:
-        sb_payload = (
-            scoreboard_fetcher()
-            if scoreboard_fetcher is not None
-            else fetch_nba_cdn_json(NBA_SCOREBOARD_URL, timeout=20.0)
-        )
-    except Exception:
-        sb_payload = None
-
-    season_year, games = parse_nba_cdn_schedule_games(
-        sched_payload,
-        sb_payload,
-        include_preseason=include_preseason,
-        venue_overrides=venue_overrides,
-    )
-    if not games:
-        raise RuntimeError("هیچ بازی معتبری در فید برنامه فصل NBA یافت نشد.")
-
-    mode_summaries: Dict[str, Any] = {}
-    for g_mode in ("FULL_NAME", "TRICODE"):
-        pid = mode_to_profile_id(g_mode)
-        rows_94, game_meta = build_94col_dataset_for_games(games, mode=g_mode)
-        pq_path = storage.parquet_path(pid)
-        summary = rows_to_parquet(
-            rows_94,
-            pq_path,
-            source_label=f"nba_cdn:{season_year}:{g_mode}",
-            game_meta_list=game_meta,
-        )
-        storage.update_profile_sync_meta(pid, f"nba_cdn:{season_year}:{g_mode}")
-        if engine is not None:
-            engine.invalidate(pid)
-        if smart_engine is not None:
-            smart_engine.invalidate(pid)
-        mode_summaries[g_mode] = summary
-
-    fn_sum = mode_summaries["FULL_NAME"]
-    return {
-        "ok": True,
-        "season_year": season_year,
-        "total_games": fn_sum["total_rows"],
-        "settled_games": fn_sum["settled_rows"],
-        "pending_games": fn_sum["pending_rows"],
-        "home_wins_up": fn_sum["up_rows"],
-        "away_wins_down": fn_sum["down_rows"],
-        "min_date": fn_sum["min_date"],
-        "max_date": fn_sum["max_date"],
-        "modes": mode_summaries,
-        "message": (
-            f"فصل {season_year} NBA از فید رسمی cdn.nba.com با موفقیت ساخته شد: "
-            f"{fn_sum['total_rows']} بازی ({fn_sum['settled_rows']} پایان‌یافته Final + "
-            f"{fn_sum['pending_rows']} پیش‌رو PENDING) در هر دو جدول ۹۴ ستونی FULL_NAME و TRICODE."
-        ),
-    }

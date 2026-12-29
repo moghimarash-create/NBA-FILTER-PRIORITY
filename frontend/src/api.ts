@@ -12,7 +12,6 @@ import {
   DecisionEngineSpecItem,
   DiscoverLockResponse,
   EnsembleLeaderboardResponse,
-  FormulaConsensusPayload,
   GematriaMode,
   ManualDayResponse,
   ManualFilterInput,
@@ -24,7 +23,6 @@ import {
   PriorityChain,
   SheetsConfig,
   SheetsSyncResponse,
-  SignalGatesConfig,
   WalkForwardDashboardResponse,
   WeeklyScheduleResponse,
 } from './types';
@@ -142,14 +140,6 @@ export const api = {
     });
   },
 
-  getSheetsConfig(): Promise<{
-    ok: boolean;
-    sheets_config: SheetsConfig;
-    has_service_account_env: boolean;
-  }> {
-    return requestJson('/api/sheets/config');
-  },
-
   saveSheetsConfig(payload: {
     spreadsheet_url: string;
     player_j1_tab?: string;
@@ -175,22 +165,6 @@ export const api = {
     });
   },
 
-  syncSheets(payload?: {
-    spreadsheet_url?: string;
-    player_j1_tab?: string;
-    scenario_c_tab?: string;
-    scenario_b_tab?: string;
-    fullname_tab?: string;
-    tricode_tab?: string;
-    modes?: DatasetMode[];
-    reconcile_nba_cdn?: boolean;
-  }): Promise<SheetsSyncResponse> {
-    return requestJson('/api/sheets/sync', {
-      method: 'POST',
-      body: JSON.stringify(payload || {}),
-    });
-  },
-
   syncAllSheetsAndNbaCdn(payload?: {
     spreadsheet_url?: string;
     reconcile_nba_cdn?: boolean;
@@ -199,15 +173,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload || { reconcile_nba_cdn: true }),
     });
-  },
-
-  getDecisionEngine(): Promise<{
-    ok: boolean;
-    decision_engine_mode: DecisionEngineMode;
-    spec: DecisionEngineSpecItem;
-    available_modes: DecisionEngineSpecItem[];
-  }> {
-    return requestJson('/api/decision-engine');
   },
 
   setDecisionEngine(decision_engine_mode: DecisionEngineMode): Promise<{
@@ -250,19 +215,6 @@ export const api = {
     return requestJson('/api/optimizer/discover-lock', {
       method: 'POST',
       body: JSON.stringify(payload || { mode: 'ALL', min_samples: 5, max_steps: 6 }),
-    });
-  },
-
-  syncDataset(profile_id: string): Promise<{
-    ok: boolean;
-    message: string;
-    audit: DatasetAudit;
-    per_mode_audits?: Partial<Record<DatasetMode, DatasetAudit>>;
-    sheets_config?: SheetsConfig;
-    profile: DatasetProfile;
-  }> {
-    return requestJson(`/api/datasets/${encodeURIComponent(profile_id)}/sync`, {
-      method: 'POST',
     });
   },
 
@@ -390,20 +342,6 @@ export const api = {
     });
   },
 
-  getFormulaConsensus(payload: {
-    timeframe?: GematriaMode;
-    target_date?: string;
-    target_game_id?: string;
-    profile_id?: string;
-  }): Promise<FormulaConsensusPayload> {
-    const params = new URLSearchParams();
-    params.set('timeframe', payload.timeframe || 'PLAYER_J1');
-    if (payload.target_date) params.set('target_date', payload.target_date);
-    if (payload.target_game_id) params.set('target_game_id', payload.target_game_id);
-    if (payload.profile_id) params.set('profile_id', payload.profile_id);
-    return requestJson(`/api/priority-chains/consensus?${params.toString()}`);
-  },
-
   getEnsembleLeaderboard(payload: {
     profile_id?: string;
     timeframe?: GematriaMode;
@@ -486,24 +424,6 @@ export const api = {
   }): Promise<WeeklyScheduleResponse> {
     const encoded = encodeURIComponent(JSON.stringify(payload));
     return requestJson(`/api/weekly/schedule?q=${encoded}`);
-  },
-
-  getGatesConfig(): Promise<{
-    ok: boolean;
-    gates_config: SignalGatesConfig;
-  }> {
-    return requestJson('/api/gates/config');
-  },
-
-  saveGatesConfig(patch: Partial<SignalGatesConfig>): Promise<{
-    ok: boolean;
-    gates_config: SignalGatesConfig;
-    message?: string;
-  }> {
-    return requestJson('/api/gates/config', {
-      method: 'POST',
-      body: JSON.stringify(patch),
-    });
   },
 
   runPriorityOptimizer(payload: {

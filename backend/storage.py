@@ -10,7 +10,6 @@ import datetime
 import json
 import os
 import re
-import shutil
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -31,6 +30,7 @@ from .asset_config import (
     DEFAULT_TRICODE_SHEET_TAB,
     DatasetMode,
     DecisionEngineMode,
+    is_differential_mode,
     mode_to_profile_id,
     normalize_dataset_mode,
     normalize_decision_engine_mode,
@@ -39,7 +39,6 @@ from .asset_config import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SEEDS_DIR = PROJECT_ROOT / "seeds"
 
 
 def resolve_data_dir() -> Path:
@@ -112,37 +111,6 @@ DEFAULT_SHEETS_CONFIG: Dict[str, Any] = {
     "per_mode_sync": {},
 }
 
-DEFAULT_SAVED_FORMULAS: List[Dict[str, Any]] = [
-    {
-        "id": "nba-prio-1",
-        "priority": 1,
-        "name": "اولویت ۱ · برتری میزبان در فاز مثبت کانال B و هارمونی زوایا",
-        "description": "Channel_B_Sign = + + Interaction_Regime = HARMONIC + Polarity_Lock = YANG_LOCK",
-        "enabled": True,
-        "expected_dir": "UP",
-        "filters": [
-            {"col_key": "Channel_B_Sign", "mode": "categorical", "values": ["+"], "negate": False, "enabled": True},
-            {"col_key": "Interaction_Regime", "mode": "categorical", "values": ["HARMONIC"], "negate": False, "enabled": True},
-            {"col_key": "Polarity_Lock", "mode": "categorical", "values": ["YANG_LOCK"], "negate": False, "enabled": True},
-        ],
-        "created_at": "2026-12-26T00:00:00+00:00",
-    },
-    {
-        "id": "nba-prio-2",
-        "priority": 2,
-        "name": "اولویت ۲ · برد میهمان در فاز منفی کانال B و تضاد زوایا",
-        "description": "Channel_C_Sign = + + Channel_B_Sign = - + Hard_Soft_Regime = HARD_DOMINANT",
-        "enabled": True,
-        "expected_dir": "DOWN",
-        "filters": [
-            {"col_key": "Channel_C_Sign", "mode": "categorical", "values": ["+"], "negate": False, "enabled": True},
-            {"col_key": "Channel_B_Sign", "mode": "categorical", "values": ["-"], "negate": False, "enabled": True},
-            {"col_key": "Hard_Soft_Regime", "mode": "categorical", "values": ["HARD_DOMINANT"], "negate": False, "enabled": True},
-        ],
-        "created_at": "2026-12-26T00:00:00+00:00",
-    },
-]
-
 _MODE_TAB_KEY_MAP: Dict[DatasetMode, str] = {
     "PLAYER_J1": "player_j1_tab",
     "SCENARIO_C": "scenario_c_tab",
@@ -166,8 +134,10 @@ class StorageManager:
         self.gates_config_file = self.data_dir / "signal_gates_config.json"
         self.decision_engine_file = self.data_dir / "decision_engine_config.json"
         self.profiles_file = self.data_dir / "profiles.json"
-        self.formulas_file = self.data_dir / "saved_formulas.json"
-        self.chains_file = self.data_dir / "priority_chains.json"  # Legacy dual-mode file (read-only migration source)
+        self.last_orphan_cleanup: Dict[str, Any] = {
+            "removed_files": [],
+            "protected_active_files": [],
+        }
         self.ensure_initialized()
 
     def mode_chains_file(self, mode: str) -> Path:
@@ -194,7 +164,6 @@ class StorageManager:
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", raw.lower())
         if safe_id in CORE_PROFILE_IDS:
             return self.data_dir / f"{safe_id}.parquet"
-        # Check common aliases like 'player_j1', 'scenario_c', 'scenario_b', 'fullname', 'tricode'
         for m, spec in DATASET_MODE_SPECS.items():
             if safe_id in (spec["slug"], f"nba_{spec['slug']}"):
                 return self.data_dir / f"{spec['profile_id']}.parquet"
@@ -272,7 +241,6 @@ class StorageManager:
                     changed = True
 
                 if not had_player_j1:
-                    # First upgrade from legacy 2-mode to 5-mode: activate PLAYER_J1 ★ default
                     p_state["active_profile_id"] = DEFAULT_PROFILE_ID
                     changed = True
 
@@ -290,57 +258,18 @@ class StorageManager:
                     },
                 )
 
-        if not self.formulas_file.exists():
-            seed_formulas_path = SEEDS_DIR / "saved_formulas.json"
-            if seed_formulas_path.exists():
-                shutil.copy2(seed_formulas_path, self.formulas_file)
-            else:
-                self._write_json_atomic(self.formulas_file, DEFAULT_SAVED_FORMULAS)
-
-        # Initialize / migrate isolated per-mode chain files (`priority_chains_<slug>.json`)
-        legacy_state: Dict[str, Any] = {}
-        if self.chains_file.exists():
-            try:
-                with open(self.chains_file, "r", encoding="utf-8") as f:
-                    raw_leg = json.load(f)
-                if isinstance(raw_leg, dict):
-                    legacy_state = raw_leg
-            except Exception:
-                legacy_state = {}
-
-        legacy_chains_all = list(legacy_state.get("chains") or [])
-
         for m in DATASET_MODES:
             spec = DATASET_MODE_SPECS[m]
             m_file = self.mode_chains_file(m)
             default_ens = spec["default_ensemble_id"]
             if not m_file.exists():
-                mig_chains: List[Dict[str, Any]] = []
-                active_id = default_ens
-                if m in ("FULL_NAME", "TRICODE") and legacy_chains_all:
-                    mig_chains = [
-                        c for c in legacy_chains_all
-                        if normalize_dataset_mode(c.get("gematria_mode") or c.get("timeframe"), default="FULL_NAME") == m
-                    ]
-                    if m == "FULL_NAME":
-                        active_id = str(
-                            legacy_state.get("active_fullname_chain_id")
-                            or legacy_state.get("active_chain_id")
-                            or default_ens
-                        )
-                    else:
-                        active_id = str(
-                            legacy_state.get("active_tricode_chain_id")
-                            or legacy_state.get("active_weekly_chain_id")
-                            or default_ens
-                        )
-                seeded_m = self._normalize_and_order_mode_chains(m, mig_chains)
+                seeded_m = self._normalize_and_order_mode_chains(m, [])
                 self._write_json_atomic(
                     m_file,
                     {
                         "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
                         "dataset_mode": m,
-                        "active_chain_id": active_id,
+                        "active_chain_id": default_ens,
                         "chains": seeded_m,
                     },
                 )
@@ -376,6 +305,116 @@ class StorageManager:
                             "chains": seeded_m,
                         },
                     )
+
+        self.cleanup_orphan_legacy_files()
+
+    def cleanup_orphan_legacy_files(self) -> Dict[str, Any]:
+        """
+        Safely remove ONLY verified pre-5-tab orphan single-slot cache/formula files
+        (`priority_chains.json`, `saved_formulas.json`, orphan unreferenced single-slot parquets,
+        and `/tmp/readonly_*` temp files) while strictly protecting:
+          - All 5 active Parquet datasets (`nba_<slug>.parquet`) + any active custom profile Parquet
+          - All 5 active formula chain files (`priority_chains_<slug>.json`)
+          - All active config/state/credential files (`sheets_config.json`, `profiles.json`,
+            `decision_engine_config.json`, `signal_gates_config.json`, `nba_results_sync_status.json`,
+            and any service-account / credential / secret file).
+        """
+        protected_names: set[str] = {
+            "sheets_config.json",
+            "profiles.json",
+            "decision_engine_config.json",
+            "signal_gates_config.json",
+            "nba_results_sync_status.json",
+        }
+        all_5_chains_ready = True
+        for m in DATASET_MODES:
+            cf = self.mode_chains_file(m)
+            protected_names.add(cf.name)
+            if not cf.exists():
+                all_5_chains_ready = False
+            protected_names.add(f"{DATASET_MODE_SPECS[m]['profile_id']}.parquet")
+
+        active_custom_parquets: set[str] = set()
+        if self.profiles_file.exists():
+            try:
+                with open(self.profiles_file, "r", encoding="utf-8") as f:
+                    p_state = json.load(f)
+                for p in p_state.get("profiles") or []:
+                    pid = str(p.get("id") or "").strip()
+                    if pid and pid not in CORE_PROFILE_IDS:
+                        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", pid.lower())
+                        active_custom_parquets.add(f"{safe_id}.parquet")
+            except Exception:
+                pass
+
+        removed: List[str] = list(self.last_orphan_cleanup.get("removed_files") or [])
+
+        def _is_credential_like(fname: str) -> bool:
+            low = fname.lower()
+            return low.startswith(".") or any(
+                kw in low for kw in ("service_account", "credential", "secret", "token", "auth", "key")
+            )
+
+        # 1. Explicit legacy single-slot JSON files in data_dir
+        legacy_json_candidates = ["saved_formulas.json"]
+        if all_5_chains_ready:
+            legacy_json_candidates.append("priority_chains.json")
+        for leg_name in legacy_json_candidates:
+            p_leg = self.data_dir / leg_name
+            if p_leg.exists() and p_leg.is_file() and leg_name not in protected_names and not _is_credential_like(leg_name):
+                try:
+                    p_leg.unlink()
+                    if leg_name not in removed:
+                        removed.append(leg_name)
+                except OSError:
+                    pass
+
+        # 2. Orphan legacy single-slot .parquet files in data_dir or datasets_dir
+        for pq_cand in list(self.data_dir.glob("*.parquet")):
+            if (
+                pq_cand.name not in protected_names
+                and pq_cand.name not in active_custom_parquets
+                and not _is_credential_like(pq_cand.name)
+            ):
+                try:
+                    pq_cand.unlink()
+                    if pq_cand.name not in removed:
+                        removed.append(pq_cand.name)
+                except OSError:
+                    pass
+
+        if self.datasets_dir.exists():
+            for ds_pq in list(self.datasets_dir.glob("*.parquet")):
+                if ds_pq.name not in active_custom_parquets and ds_pq.name not in protected_names:
+                    try:
+                        ds_pq.unlink()
+                        rel_n = f"datasets/{ds_pq.name}"
+                        if rel_n not in removed:
+                            removed.append(rel_n)
+                    except OSError:
+                        pass
+
+        # 3. Clean temporary research `/tmp/readonly_*` artifacts if any exist
+        tmp_dir = Path("/tmp")
+        if tmp_dir.exists():
+            for tmp_ro in list(tmp_dir.glob("readonly_*")):
+                if tmp_ro.is_file():
+                    try:
+                        tmp_ro.unlink()
+                        t_name = f"/tmp/{tmp_ro.name}"
+                        if t_name not in removed:
+                            removed.append(t_name)
+                    except OSError:
+                        pass
+
+        present_protected = sorted(
+            p.name for p in self.data_dir.iterdir() if p.is_file() and (p.name in protected_names or _is_credential_like(p.name))
+        )
+        self.last_orphan_cleanup = {
+            "removed_files": removed,
+            "protected_active_files": present_protected,
+        }
+        return self.last_orphan_cleanup
 
     @staticmethod
     def _write_json_atomic(target: Path, data: Any) -> None:
@@ -766,77 +805,47 @@ class StorageManager:
             pq_path.unlink()
         return self.load_profiles_state()
 
-    # ---- Priority Formula Bank ----
-    def load_formulas(self) -> List[Dict[str, Any]]:
-        self.ensure_initialized()
-        with open(self.formulas_file, "r", encoding="utf-8") as f:
-            items = json.load(f)
-        items.sort(key=lambda x: int(x.get("priority", 999)))
-        for idx, item in enumerate(items, start=1):
-            item["priority"] = idx
-        return items
-
-    def save_formulas(self, formulas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        for idx, item in enumerate(formulas, start=1):
-            item["priority"] = idx
-        self._write_json_atomic(self.formulas_file, formulas)
-        return formulas
-
-    def add_formula(
-        self,
-        name: str,
-        filters: List[Dict[str, Any]],
-        description: str = "",
-        expected_dir: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        formulas = self.load_formulas()
-        new_item = {
-            "id": f"formula-{uuid.uuid4().hex[:8]}",
-            "priority": len(formulas) + 1,
-            "name": name.strip() or f"فرمول اولویت {len(formulas) + 1}",
-            "description": description.strip(),
-            "enabled": True,
-            "expected_dir": expected_dir,
-            "filters": filters,
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        }
-        formulas.append(new_item)
-        self.save_formulas(formulas)
-        return new_item
-
-    def update_formula(self, formula_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
-        formulas = self.load_formulas()
-        target = next((f for f in formulas if f["id"] == formula_id), None)
-        if not target:
-            raise KeyError(f"فرمول '{formula_id}' یافت نشد.")
-        for k in ("name", "description", "enabled", "expected_dir", "filters"):
-            if k in patch and patch[k] is not None:
-                target[k] = patch[k]
-        self.save_formulas(formulas)
-        return target
-
-    def delete_formula(self, formula_id: str) -> List[Dict[str, Any]]:
-        formulas = [f for f in self.load_formulas() if f["id"] != formula_id]
-        return self.save_formulas(formulas)
-
-    def reorder_formulas(self, ordered_ids: List[str]) -> List[Dict[str, Any]]:
-        formulas = self.load_formulas()
-        by_id = {f["id"]: f for f in formulas}
-        reordered: List[Dict[str, Any]] = []
-        for fid in ordered_ids:
-            if fid in by_id:
-                reordered.append(by_id.pop(fid))
-        for remaining in formulas:
-            if remaining["id"] in by_id:
-                reordered.append(remaining)
-        return self.save_formulas(reordered)
-
-    def reset_default_formulas(self) -> List[Dict[str, Any]]:
-        return self.save_formulas(copy.deepcopy(DEFAULT_SAVED_FORMULAS))
-
     # ---- Smart Priority Chains (Physically Isolated across 5 Mode JSON Files on `/app/data/`) ----
     @staticmethod
+    def _sanitize_steps_for_mode(
+        mode: DatasetMode,
+        raw_steps: Optional[List[Dict[str, Any]]],
+        *,
+        strict_reject_blacklisted: bool = False,
+    ) -> List[Dict[str, Any]]:
+        from .schema import (
+            DIFFERENTIAL_EXCLUDED_COL_KEYS,
+            EXCLUDED_DISCOVERY_COLUMNS,
+            resolve_column,
+        )
+
+        is_diff = is_differential_mode(mode)
+        cleaned: List[Dict[str, Any]] = []
+        for st in raw_steps or []:
+            raw_ck = st.get("col_key")
+            try:
+                sp = resolve_column(raw_ck)
+                ck = sp.col_key
+            except Exception:
+                ck = str(raw_ck or "").strip()
+            if ck in EXCLUDED_DISCOVERY_COLUMNS:
+                if strict_reject_blacklisted:
+                    raise ValueError(
+                        f"ستون مشتق پسینی '{ck}' (Step 4) در لیست سیاه دائمی قرار دارد و مجاز به ورود به هیچ زنجیره‌ای نیست."
+                    )
+                continue
+            if is_diff and ck in DIFFERENTIAL_EXCLUDED_COL_KEYS:
+                if strict_reject_blacklisted:
+                    raise ValueError(
+                        f"ستون '{ck}' در حالت تفاضلی '{mode}' مجاز نیست؛ از Net_BCD_Total استفاده کنید."
+                    )
+                continue
+            cleaned.append(st)
+        return cleaned
+
+    @classmethod
     def _normalize_and_order_mode_chains(
+        cls,
         mode: DatasetMode,
         raw_chains: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
@@ -871,7 +880,7 @@ class StorageManager:
                 slot_mode, _, badge_code = ALL_BASE1_SLOT_IDS[cid]
                 if slot_mode != m:
                     continue
-                steps_list = list(c_copy.get("steps") or [])
+                steps_list = cls._sanitize_steps_for_mode(m, list(c_copy.get("steps") or []))
                 if bool(c_copy.get("is_custom_base1", False)) and len(steps_list) > 0:
                     base1_custom = {
                         "id": cid,
@@ -897,7 +906,7 @@ class StorageManager:
                 slot_mode, slot_num, _, badge_code = ALL_DISCOVERY_SLOT_IDS[cid]
                 if slot_mode != m:
                     continue
-                steps_list = list(c_copy.get("steps") or [])
+                steps_list = cls._sanitize_steps_for_mode(m, list(c_copy.get("steps") or []))
                 is_emp = bool(c_copy.get("is_empty", False)) or len(steps_list) == 0
                 if is_emp:
                     if bool(c_copy.get("user_cleared", False)):
@@ -934,6 +943,7 @@ class StorageManager:
             c_copy["slot_type"] = "custom"
             c_copy["order_mode"] = str(c_copy.get("order_mode") or "priority")
             c_copy["min_samples"] = int(c_copy.get("min_samples") or 5)
+            c_copy["steps"] = cls._sanitize_steps_for_mode(m, list(c_copy.get("steps") or []))
             custom_list.append(c_copy)
 
         mode_out: List[Dict[str, Any]] = copy.deepcopy(DEFAULT_PRIORITY_CHAINS_BY_MODE[m])
@@ -1077,6 +1087,8 @@ class StorageManager:
                             chain_id = base1_alias
 
         spec_m = DATASET_MODE_SPECS[g_mode]
+        if steps is not None:
+            steps = self._sanitize_steps_for_mode(g_mode, steps, strict_reject_blacklisted=True)
         bundle = self._load_single_mode_chains_bundle(g_mode)
         mode_chains: List[Dict[str, Any]] = list(bundle["chains"])
         mode_active_id: str = str(bundle["active_chain_id"])

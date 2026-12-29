@@ -17,7 +17,6 @@ Strict Anti-Leakage Guarantees:
 """
 from __future__ import annotations
 
-import bisect
 import collections
 import datetime
 import math
@@ -31,7 +30,6 @@ from .asset_config import (
     DECISION_ENGINE_MODES,
     DECISION_ENGINE_SPECS,
     DEFAULT_DATASET_MODE,
-    DEFAULT_DECISION_ENGINE_MODE,
     TRAIN_CUTOFF_DATE,
     DatasetMode,
     DecisionEngineMode,
@@ -86,11 +84,6 @@ def _sigmoid(z: float) -> float:
     if z <= -35.0:
         return 1e-15
     return 1.0 / (1.0 + math.exp(-z))
-
-
-def _logit(p: float) -> float:
-    pc = max(1e-6, min(1.0 - 1e-6, float(p)))
-    return math.log(pc / (1.0 - pc))
 
 
 def _season_start_year(iso_date: str) -> int:

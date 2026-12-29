@@ -13,19 +13,8 @@ import duckdb
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from .asset_config import ASSET_NAME_FA, PRICE_DECIMALS, SERVICE_CODE
-from .schema import COLUMNS_94, KEY_GRID_COLUMNS, ColumnSpec, resolve_column
-
-
-def _natural_sort_key(val: str) -> Tuple[int, Any]:
-    """Sort values like '0 FIRE', '2 FIRE', '10 FIRE' or '0000'..'1111' or '-2'..'15' naturally."""
-    s = val.strip()
-    if re.match(r"^[01]{4}$", s):
-        return (0, s)
-    m = re.match(r"^(-?\d+(?:\.\d+)?)\s*(.*)$", s)
-    if m:
-        return (1, (float(m.group(1)), m.group(2)))
-    return (2, s)
+from .asset_config import ASSET_NAME_FA, PRICE_DECIMALS, SERVICE_CODE, normalize_dataset_mode
+from .schema import COLUMNS_94, KEY_GRID_COLUMNS, resolve_column
 
 
 def _format_stats_dict(
@@ -131,7 +120,6 @@ class DuckDBEngine:
         self._loaded_mtimes: Dict[str, int] = {}
         self._table_cols: Dict[str, set[str]] = {}
         self._audit_cache: Dict[str, Dict[str, Any]] = {}
-        self._col_dist_cache: Dict[Tuple[str, bool], Dict[int, Dict[str, Any]]] = {}
         self._target_row_cache: Dict[Tuple[str, str, str], Optional[Dict[str, Any]]] = {}
 
     def _table_name(self, profile_id: str) -> str:
@@ -156,9 +144,6 @@ class DuckDBEngine:
                 self._table_cols[profile_id] = cols
                 self._loaded_mtimes[profile_id] = mtime
                 self._audit_cache.pop(profile_id, None)
-                for k in list(self._col_dist_cache.keys()):
-                    if k[0] == profile_id:
-                        self._col_dist_cache.pop(k, None)
                 for k in list(self._target_row_cache.keys()):
                     if k[0] == profile_id:
                         self._target_row_cache.pop(k, None)
@@ -210,9 +195,6 @@ class DuckDBEngine:
             self._loaded_mtimes.pop(profile_id, None)
             self._table_cols.pop(profile_id, None)
             self._audit_cache.pop(profile_id, None)
-            for k in list(self._col_dist_cache.keys()):
-                if k[0] == profile_id:
-                    self._col_dist_cache.pop(k, None)
             for k in list(self._target_row_cache.keys()):
                 if k[0] == profile_id:
                     self._target_row_cache.pop(k, None)
@@ -563,94 +545,6 @@ class DuckDBEngine:
             }
             self._target_row_cache[cache_k] = res_dict
             return res_dict
-
-    def get_columns_workbench(
-        self,
-        profile_id: str,
-        parquet_path: Path,
-        target_date: Optional[str] = None,
-        daily_only: bool = True,
-        target_game_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        t0 = time.perf_counter()
-        tbl = self.ensure_loaded(profile_id, parquet_path)
-        cache_key = (profile_id, daily_only)
-
-        with self._lock:
-            if cache_key not in self._col_dist_cache:
-                where_base = "WHERE is_daily" if daily_only else ""
-                dist_map: Dict[int, Dict[str, Any]] = {}
-
-                num_specs = [c for c in COLUMNS_94 if c.has_numeric]
-                agg_exprs = []
-                for c in num_specs:
-                    agg_exprs.append(f"MIN({c.num_col})")
-                    agg_exprs.append(f"MAX({c.num_col})")
-                mm_row = self._conn.execute(
-                    f"SELECT {', '.join(agg_exprs)} FROM {tbl} {where_base}"
-                ).fetchone()
-
-                mm_lookup: Dict[int, Tuple[Optional[float], Optional[float]]] = {}
-                for i, c in enumerate(num_specs):
-                    mn = mm_row[2 * i]
-                    mx = mm_row[2 * i + 1]
-                    mm_lookup[c.index] = (
-                        round(float(mn), 4) if mn is not None else None,
-                        round(float(mx), 4) if mx is not None else None,
-                    )
-
-                for c in COLUMNS_94:
-                    info: Dict[str, Any] = {
-                        "min_val": mm_lookup.get(c.index, (None, None))[0],
-                        "max_val": mm_lookup.get(c.index, (None, None))[1],
-                        "options": [],
-                        "unique_count": 0,
-                    }
-                    if c.kind in ("categorical", "discrete_numeric"):
-                        v_rows = self._conn.execute(
-                            f"""
-                            SELECT TRIM({c.str_col}) AS v, COUNT(*) AS cnt
-                            FROM {tbl}
-                            {where_base}
-                            GROUP BY 1
-                            """
-                        ).fetchall()
-                        non_empty = [(r[0], int(r[1])) for r in v_rows if r[0] != ""]
-                        blank_cnt = sum(int(r[1]) for r in v_rows if r[0] == "")
-                        non_empty.sort(key=lambda pair: _natural_sort_key(pair[0]))
-                        opts = [{"value": val, "count": cnt} for val, cnt in non_empty]
-                        if blank_cnt > 0:
-                            opts.append({"value": "(BLANK)", "count": blank_cnt})
-                        info["options"] = opts
-                        info["unique_count"] = len(non_empty)
-                    dist_map[c.index] = info
-
-                self._col_dist_cache[cache_key] = dist_map
-
-            dist_map = self._col_dist_cache[cache_key]
-
-        target_row = self.get_target_row_dict(
-            profile_id,
-            parquet_path,
-            target_date,
-            daily_only=daily_only,
-            target_game_id=target_game_id,
-        )
-        target_vals = target_row["values"] if target_row else {}
-
-        columns_payload = []
-        for c in COLUMNS_94:
-            d = c.to_dict()
-            d.update(dist_map[c.index])
-            d["target_value"] = target_vals.get(c.col_key, "")
-            columns_payload.append(d)
-
-        return {
-            "target_row": target_row,
-            "key_grid_columns": KEY_GRID_COLUMNS,
-            "columns": columns_payload,
-            "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
 
     # ---- Core Filter Query: Funnel + 4 Anti-Overfitting KPIs + Target Game Verdict + Paginated Grid ----
     def query_workbench(
@@ -1060,487 +954,16 @@ class DuckDBEngine:
             },
         }
 
-    # ---- Auto-Rule Scanner 80%+ for Target NBA Game ----
-    def scan_target_rules(
-        self,
-        profile_id: str,
-        parquet_path: Path,
-        target_date: Optional[str] = None,
-        min_win_rate: float = 80.0,
-        min_samples: int = 5,
-        max_combo_size: int = 3,
-        walk_forward: bool = True,
-        daily_only: bool = True,
-        direction_filter: str = "ALL",
-        limit: int = 60,
-        target_game_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Exhaustively scan 2-column and 3-column combinations matching Target NBA Game's exact values."""
-        t0 = time.perf_counter()
-        tbl = self.ensure_loaded(profile_id, parquet_path)
-        audit = self.get_dataset_audit(profile_id, parquet_path)
-        target_row = self.get_target_row_dict(
-            profile_id,
-            parquet_path,
-            target_date,
-            daily_only=daily_only,
-            target_game_id=target_game_id,
-        )
-        t_date = (
-            target_row["date"]
-            if target_row
-            else ((target_date or "").strip() or audit["last_settled_date"] or audit["max_date"])
-        )
-        if not target_row:
-            return {
-                "target_date": t_date,
-                "target_game_id": target_game_id or "",
-                "rules": [],
-                "candidate_features_count": 0,
-                "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
-
-        candidates: List[Tuple[ColumnSpec, str]] = []
-        for spec in COLUMNS_94:
-            if not spec.scanner_eligible:
-                continue
-            t_val = (target_row["values"].get(spec.col_key) or "").strip()
-            if not t_val or t_val.upper() in ("N/A", "NA"):
-                continue
-            candidates.append((spec, t_val))
-
-        if len(candidates) < 2:
-            return {
-                "target_date": t_date,
-                "target_game_id": target_row["game_id"],
-                "rules": [],
-                "candidate_features_count": len(candidates),
-                "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
-
-        bool_exprs = [f"(TRIM({spec.str_col}) = ?)" for spec, _ in candidates]
-        params: List[Any] = [val for _, val in candidates]
-
-        where_parts = ["1=1", "is_daily"]
-        with self._lock:
-            proj_rows = self._conn.execute(
-                f"""
-                SELECT norm_date, actual_dir_norm, COALESCE(n91, 0.0), {', '.join(bool_exprs)}
-                FROM {tbl}
-                WHERE {' AND '.join(where_parts)}
-                """,
-                params,
-            ).fetchall()
-
-        anchor = t_date if (walk_forward and t_date) else (audit["last_settled_date"] or t_date)
-        d_365 = _date_minus_days(anchor, 365)
-        d_90 = _date_minus_days(anchor, 90)
-
-        num_cands = len(candidates)
-        mask_up = [0] * num_cands
-        mask_dn = [0] * num_cands
-        mask_365_up = [0] * num_cands
-        mask_365_dn = [0] * num_cands
-        mask_90_up = [0] * num_cands
-        mask_90_dn = [0] * num_cands
-        mask_pend = [0] * num_cands
-
-        settled_changes: List[float] = []
-        settled_idx = 0
-        pend_idx = 0
-
-        for r in proj_rows:
-            nd, adir, pchg = r[0], r[1], float(r[2])
-            if adir == "PENDING":
-                bit_p = 1 << pend_idx
-                for c_i in range(num_cands):
-                    if r[3 + c_i]:
-                        mask_pend[c_i] |= bit_p
-                pend_idx += 1
-            elif adir in ("UP", "DOWN"):
-                if walk_forward and t_date and not (nd and nd < t_date):
-                    continue
-                bit_s = 1 << settled_idx
-                is_up = adir == "UP"
-                in_365 = bool(nd and nd >= d_365 and (nd < anchor if walk_forward else nd <= anchor))
-                in_90 = bool(nd and nd >= d_90 and (nd < anchor if walk_forward else nd <= anchor))
-                for c_i in range(num_cands):
-                    if r[3 + c_i]:
-                        if is_up:
-                            mask_up[c_i] |= bit_s
-                            if in_365:
-                                mask_365_up[c_i] |= bit_s
-                            if in_90:
-                                mask_90_up[c_i] |= bit_s
-                        else:
-                            mask_dn[c_i] |= bit_s
-                            if in_365:
-                                mask_365_dn[c_i] |= bit_s
-                            if in_90:
-                                mask_90_dn[c_i] |= bit_s
-                settled_changes.append(pchg)
-                settled_idx += 1
-
-        active_indices = [
-            i for i in range(num_cands) if (mask_up[i].bit_count() + mask_dn[i].bit_count()) >= min_samples
-        ]
-
-        dir_want = (direction_filter or "ALL").upper()
-        raw_hits: List[Tuple[float, int, str, int, int, int, int, int, int, int, Tuple[int, ...], int]] = []
-
-        def _record_if_valid(combo_idxs: Tuple[int, ...], u_m: int, d_m: int) -> None:
-            up_c = u_m.bit_count()
-            dn_c = d_m.bit_count()
-            n_c = up_c + dn_c
-            if n_c < min_samples:
-                return
-            wr = max(up_c, dn_c) / n_c * 100.0
-            if wr < min_win_rate:
-                return
-            dom = "UP" if up_c >= dn_c else "DOWN"
-            if dir_want in ("UP", "DOWN") and dom != dir_want:
-                return
-
-            p_m = mask_pend[combo_idxs[0]]
-            u365 = mask_365_up[combo_idxs[0]]
-            d365 = mask_365_dn[combo_idxs[0]]
-            u90 = mask_90_up[combo_idxs[0]]
-            d90 = mask_90_dn[combo_idxs[0]]
-            for ci in combo_idxs[1:]:
-                p_m &= mask_pend[ci]
-                u365 &= mask_365_up[ci]
-                d365 &= mask_365_dn[ci]
-                u90 &= mask_90_up[ci]
-                d90 &= mask_90_dn[ci]
-
-            raw_hits.append(
-                (
-                    wr,
-                    n_c,
-                    dom,
-                    up_c,
-                    dn_c,
-                    u365.bit_count(),
-                    d365.bit_count(),
-                    u90.bit_count(),
-                    d90.bit_count(),
-                    p_m.bit_count(),
-                    combo_idxs,
-                    u_m | d_m,
-                )
-            )
-
-        n_act = len(active_indices)
-        for a_pos in range(n_act):
-            i1 = active_indices[a_pos]
-            cg1 = candidates[i1][0].collinear_group
-            u1, d1 = mask_up[i1], mask_dn[i1]
-            for b_pos in range(a_pos + 1, n_act):
-                i2 = active_indices[b_pos]
-                cg2 = candidates[i2][0].collinear_group
-                if cg1 and cg1 == cg2:
-                    continue
-                u12 = u1 & mask_up[i2]
-                d12 = d1 & mask_dn[i2]
-                if (u12.bit_count() + d12.bit_count()) < min_samples:
-                    continue
-                _record_if_valid((i1, i2), u12, d12)
-
-                if max_combo_size >= 3:
-                    for c_pos in range(b_pos + 1, n_act):
-                        i3 = active_indices[c_pos]
-                        cg3 = candidates[i3][0].collinear_group
-                        if cg3 and (cg3 == cg1 or cg3 == cg2):
-                            continue
-                        u123 = u12 & mask_up[i3]
-                        d123 = d12 & mask_dn[i3]
-                        if (u123.bit_count() + d123.bit_count()) < min_samples:
-                            continue
-                        _record_if_valid((i1, i2, i3), u123, d123)
-
-        raw_hits.sort(key=lambda h: (-round(h[0], 4), -h[1], len(h[10])))
-
-        selected_rules: List[Dict[str, Any]] = []
-        seen_signatures: List[Tuple[int, int]] = []
-
-        for hit in raw_hits:
-            wr, n_c, dom, up_c, dn_c, u365_c, d365_c, u90_c, d90_c, pend_c, idxs, comb_mask = hit
-            if any(prev_mask == comb_mask and prev_len < len(idxs) for prev_mask, prev_len in seen_signatures):
-                continue
-            seen_signatures.append((comb_mask, len(idxs)))
-
-            total_chg = 0.0
-            m_tmp = comb_mask
-            while m_tmp:
-                lsb = m_tmp & -m_tmp
-                bit_pos = lsb.bit_length() - 1
-                total_chg += settled_changes[bit_pos]
-                m_tmp ^= lsb
-            avg_chg = round(total_chg / n_c, 1) if n_c > 0 else 0.0
-
-            n365 = u365_c + d365_c
-            wr365 = round((u365_c if dom == "UP" else d365_c) / n365 * 100.0, 1) if n365 > 0 else None
-            n90 = u90_c + d90_c
-            wr90 = round((u90_c if dom == "UP" else d90_c) / n90 * 100.0, 1) if n90 > 0 else None
-
-            conds = []
-            for ci in idxs:
-                sp, val = candidates[ci]
-                conds.append(
-                    {
-                        "col_key": sp.col_key,
-                        "excel_letter": sp.excel_letter,
-                        "name": sp.name,
-                        "persian_label": sp.persian_label,
-                        "mode": "categorical",
-                        "values": [val],
-                        "negate": False,
-                        "enabled": True,
-                    }
-                )
-
-            selected_rules.append(
-                {
-                    "rank": len(selected_rules) + 1,
-                    "combo_size": len(idxs),
-                    "dominant_dir": dom,
-                    "win_rate_pct": round(wr, 2),
-                    "settled_count": n_c,
-                    "up_count": up_c,
-                    "down_count": dn_c,
-                    "avg_price_change": avg_chg,
-                    "directional_avg_usd": round(-avg_chg if dom == "DOWN" else avg_chg, 1),
-                    "n_365d": n365,
-                    "win_rate_365d": wr365,
-                    "n_90d": n90,
-                    "win_rate_90d": wr90,
-                    "pending_hits": pend_c,
-                    "title": " + ".join(f"{c['excel_letter']}:{c['name']}={c['values'][0]}" for c in conds),
-                    "filters": conds,
-                }
-            )
-            if len(selected_rules) >= limit:
-                break
-
-        return {
-            "target_date": t_date,
-            "target_game_id": target_row["game_id"],
-            "matchup": target_row["matchup"],
-            "walk_forward": walk_forward,
-            "min_win_rate": min_win_rate,
-            "min_samples": min_samples,
-            "max_combo_size": max_combo_size,
-            "candidate_features_count": len(candidates),
-            "total_matching_rules": len(raw_hits),
-            "rules": selected_rules,
-            "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
-
-    # ---- Priority Formula Bank Live Stats & Upcoming PENDING NBA Games Radar ----
-    def evaluate_formulas_and_radar(
-        self,
-        profile_id: str,
-        parquet_path: Path,
-        formulas: Sequence[Dict[str, Any]],
-        walk_forward: bool = False,
-        target_date: Optional[str] = None,
-        daily_only: bool = True,
-    ) -> Dict[str, Any]:
-        t0 = time.perf_counter()
-        tbl = self.ensure_loaded(profile_id, parquet_path)
-        audit = self.get_dataset_audit(profile_id, parquet_path)
-        t_date = (target_date or "").strip() or audit["last_settled_date"] or audit["max_date"]
-        anchor = t_date if (walk_forward and t_date) else (audit["last_settled_date"] or t_date)
-        op_upper = "<" if (walk_forward and t_date) else "<="
-        d_365 = _date_minus_days(anchor, 365)
-        d_90 = _date_minus_days(anchor, 90)
-
-        meta_sql = self._meta_select_sql(profile_id)
-        pend_base = "actual_dir_norm = 'PENDING' AND is_daily"
-        with self._lock:
-            pending_rows = self._conn.execute(
-                f"""
-                SELECT row_order, norm_date, s01, s22, s19, s50, s39, s43, s87, s28, {meta_sql}
-                FROM {tbl}
-                WHERE {pend_base}
-                ORDER BY norm_date ASC, row_order ASC
-                """
-            ).fetchall()
-
-        pending_by_row_order: Dict[int, Dict[str, Any]] = {}
-        radar_days: List[Dict[str, Any]] = []
-        for pr in pending_rows:
-            m_info = self._unpack_meta_dict(pr[10:36])
-            day_obj = {
-                "row_order": int(pr[0]),
-                "date": pr[1] or "",
-                "day": pr[2] or "",
-                "weekday": pr[3] or "",
-                "geo_fig": pr[4] or "",
-                "bcd_phase": pr[5] or "",
-                "elem_pair": pr[6] or "",
-                "polarity_lock": pr[7] or "",
-                "astro_power_tier": pr[8] or "",
-                "ruler_sync": pr[9] or "",
-                **m_info,
-                "triggered_formulas": [],
-                "primary_signal": None,
-                "consensus_dir": "NO_SIGNAL",
-            }
-            pending_by_row_order[int(pr[0])] = day_obj
-            radar_days.append(day_obj)
-
-        enriched_formulas: List[Dict[str, Any]] = []
-        for f_item in formulas:
-            f_copy = dict(f_item)
-            preds: List[str] = []
-            params: List[Any] = []
-            labels: List[str] = []
-            for st in f_item.get("filters") or []:
-                try:
-                    sql_p, prms, spec = self.compile_single_filter(st)
-                    labels.append(self.describe_filter_step(st, spec))
-                    if sql_p:
-                        preds.append(sql_p)
-                        params.extend(prms)
-                except KeyError:
-                    continue
-
-            f_copy["filter_labels"] = labels
-            if not preds:
-                f_copy["stats"] = _format_stats_dict(0, 0, 0, 0, None, None, None, None)
-                f_copy["pending_dates"] = []
-                enriched_formulas.append(f_copy)
-                continue
-
-            hist_clauses = ["1=1", "is_daily"]
-            hist_params: List[Any] = []
-            if walk_forward and t_date:
-                hist_clauses.append("(norm_date <> '' AND norm_date < ?)")
-                hist_params.append(t_date)
-            hist_clauses.extend(preds)
-            hist_params.extend(params)
-
-            with self._lock:
-                s_row = self._conn.execute(
-                    f"""
-                    SELECT
-                        COUNT(*) FILTER (WHERE actual_dir_norm = 'UP'),
-                        COUNT(*) FILTER (WHERE actual_dir_norm = 'DOWN'),
-                        COUNT(*) FILTER (WHERE actual_dir_norm = 'PENDING'),
-                        COUNT(*),
-                        AVG(n91) FILTER (WHERE actual_dir_norm IN ('UP', 'DOWN')),
-                        SUM(n91) FILTER (WHERE actual_dir_norm IN ('UP', 'DOWN')),
-                        AVG(n92) FILTER (WHERE actual_dir_norm IN ('UP', 'DOWN')),
-                        SUM(n92) FILTER (WHERE actual_dir_norm IN ('UP', 'DOWN')),
-                        COUNT(*) FILTER (WHERE norm_date >= '{d_365}' AND norm_date {op_upper} '{anchor}' AND actual_dir_norm = 'UP'),
-                        COUNT(*) FILTER (WHERE norm_date >= '{d_365}' AND norm_date {op_upper} '{anchor}' AND actual_dir_norm = 'DOWN'),
-                        COUNT(*) FILTER (WHERE norm_date >= '{d_90}' AND norm_date {op_upper} '{anchor}' AND actual_dir_norm = 'UP'),
-                        COUNT(*) FILTER (WHERE norm_date >= '{d_90}' AND norm_date {op_upper} '{anchor}' AND actual_dir_norm = 'DOWN')
-                    FROM {tbl}
-                    WHERE {' AND '.join(hist_clauses)}
-                    """,
-                    hist_params,
-                ).fetchone()
-
-                p_matches = self._conn.execute(
-                    f"""
-                    SELECT row_order, norm_date
-                    FROM {tbl}
-                    WHERE {pend_base} AND {' AND '.join(preds)}
-                    ORDER BY norm_date ASC, row_order ASC
-                    """,
-                    params,
-                ).fetchall()
-
-            stats = _format_stats_dict(*s_row[0:8])
-            u365, d365 = int(s_row[8] or 0), int(s_row[9] or 0)
-            u90, d90 = int(s_row[10] or 0), int(s_row[11] or 0)
-            dom = stats["dominant_dir"]
-            stats["n_365d"] = u365 + d365
-            stats["win_rate_365d"] = (
-                round((u365 if dom == "UP" else d365) / (u365 + d365) * 100.0, 1)
-                if (u365 + d365) > 0 and dom in ("UP", "DOWN")
-                else None
-            )
-            stats["n_90d"] = u90 + d90
-            stats["win_rate_90d"] = (
-                round((u90 if dom == "UP" else d90) / (u90 + d90) * 100.0, 1)
-                if (u90 + d90) > 0 and dom in ("UP", "DOWN")
-                else None
-            )
-
-            matched_dates = [pm[1] for pm in p_matches]
-            stats["pending_count"] = len(matched_dates)
-            f_copy["stats"] = stats
-            f_copy["pending_dates"] = matched_dates
-            enriched_formulas.append(f_copy)
-
-            if f_copy.get("enabled", True):
-                sig_dir = dom if dom in ("UP", "DOWN") else (f_copy.get("expected_dir") or "NEUTRAL")
-                for ro, _ in p_matches:
-                    day_entry = pending_by_row_order.get(int(ro))
-                    if day_entry is not None:
-                        trig = {
-                            "formula_id": f_copy["id"],
-                            "priority": f_copy["priority"],
-                            "name": f_copy["name"],
-                            "predicted_dir": sig_dir,
-                            "win_rate_pct": stats["win_rate_pct"],
-                            "settled_count": stats["settled_count"],
-                            "avg_price_change": stats["avg_price_change"],
-                            "filters": f_copy.get("filters") or [],
-                        }
-                        day_entry["triggered_formulas"].append(trig)
-
-        active_signal_days = 0
-        up_signal_days = 0
-        down_signal_days = 0
-        for d_obj in radar_days:
-            trigs = d_obj["triggered_formulas"]
-            if trigs:
-                trigs.sort(key=lambda x: int(x["priority"]))
-                d_obj["primary_signal"] = trigs[0]
-                dirs = {t["predicted_dir"] for t in trigs if t["predicted_dir"] in ("UP", "DOWN")}
-                if len(dirs) == 1:
-                    d_obj["consensus_dir"] = trigs[0]["predicted_dir"]
-                elif len(dirs) > 1:
-                    d_obj["consensus_dir"] = f"PRIORITY_{trigs[0]['predicted_dir']}_MIXED"
-                else:
-                    d_obj["consensus_dir"] = trigs[0]["predicted_dir"]
-                active_signal_days += 1
-                if trigs[0]["predicted_dir"] == "UP":
-                    up_signal_days += 1
-                elif trigs[0]["predicted_dir"] == "DOWN":
-                    down_signal_days += 1
-
-        return {
-            "query_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "formulas": enriched_formulas,
-            "radar_summary": {
-                "total_pending_days": len(radar_days),
-                "active_signal_days": active_signal_days,
-                "up_signal_days": up_signal_days,
-                "down_signal_days": down_signal_days,
-                "unmatched_days": len(radar_days) - active_signal_days,
-                "date_from": radar_days[0]["date"] if radar_days else "",
-                "date_to": radar_days[-1]["date"] if radar_days else "",
-            },
-            "radar_days": radar_days,
-        }
-
-    # ---- 4-Sheet Excel (.xlsx) Export (Zero Kalshi — Pure NBA 94-Column & Twin Projections) ----
+    # ---- 3-Sheet Excel (.xlsx) Export (Zero Kalshi — Pure NBA 94-Column & Twin Projections) ----
     def export_filtered_xlsx(
         self,
         profile: Dict[str, Any],
         parquet_path: Path,
         filters: Sequence[Dict[str, Any]],
-        formulas: Sequence[Dict[str, Any]],
         target_date: Optional[str] = None,
         walk_forward: bool = False,
         daily_only: bool = True,
         score_projections: Optional[Dict[str, Any]] = None,
-        weekly_only: bool = False,
         override_row_orders: Optional[List[int]] = None,
         target_game_id: Optional[str] = None,
     ) -> bytes:
@@ -1550,19 +973,11 @@ class DuckDBEngine:
             filters=filters,
             target_date=target_date,
             walk_forward=walk_forward,
-            daily_only=True,
+            daily_only=daily_only,
             include_pending_in_grid=True,
             page=1,
             page_size=500,
             target_game_id=target_game_id,
-        )
-        radar_res = self.evaluate_formulas_and_radar(
-            profile_id=profile["id"],
-            parquet_path=parquet_path,
-            formulas=formulas,
-            walk_forward=walk_forward,
-            target_date=target_date,
-            daily_only=True,
         )
 
         tbl = self.ensure_loaded(profile["id"], parquet_path)
@@ -1607,20 +1022,14 @@ class DuckDBEngine:
 
         wb = openpyxl.Workbook()
         header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
-        gold_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
         green_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
         header_font = Font(bold=True, color="F8FAFC")
-        bold_font = Font(bold=True)
 
         # Sheet 1: Summary_And_Funnel
-        from .smart_narrowing import DEFAULT_FULLNAME_PRIORITY_CHAINS, DEFAULT_TRICODE_PRIORITY_CHAINS
+        from .smart_narrowing import DEFAULT_PRIORITY_CHAINS_BY_MODE
 
-        g_mode = str(profile.get("gematria_mode") or "FULL_NAME").upper()
-        default_base1_name = (
-            DEFAULT_TRICODE_PRIORITY_CHAINS[0]["name"]
-            if g_mode == "TRICODE"
-            else DEFAULT_FULLNAME_PRIORITY_CHAINS[0]["name"]
-        )
+        g_mode = normalize_dataset_mode(profile.get("dataset_mode") or profile.get("gematria_mode"))
+        default_base1_name = DEFAULT_PRIORITY_CHAINS_BY_MODE[g_mode][0]["name"]
         ws1 = wb.active
         ws1.title = "Summary_And_Funnel"
         ws1.append([f"{SERVICE_CODE} — گزارش تحلیلی فیلتر دیتابیس ۹۴ ستونی {ASSET_NAME_FA} ({g_mode})"])
@@ -1710,61 +1119,7 @@ class DuckDBEngine:
                 c_cell.value = s_val
                 c_cell.number_format = "@"
 
-        # Sheet 3: Pending_Upcoming_Games_Radar
-        ws3 = wb.create_sheet(title="Pending_Upcoming_Games_Radar")
-        ws3.append(
-            [
-                "Date",
-                "Game_ID",
-                "Matchup",
-                "Arena",
-                "Weekday",
-                "GEO-FIG",
-                "BCD_Phase",
-                "Elem_Pair",
-                "Polarity_Lock",
-                "Astro_Power_Tier",
-                "Primary_Priority_Formula",
-                "Predicted_Dir",
-                "Historical_Win_Rate_%",
-                "Historical_N",
-            ]
-        )
-        for cell in ws3[1]:
-            cell.fill = header_fill
-            cell.font = header_font
-        ws3.freeze_panes = "A2"
-
-        for rd in radar_res["radar_days"]:
-            prim = rd["primary_signal"]
-            r_idx = ws3.max_row + 1
-            vals_3 = [
-                rd["date"],
-                rd.get("game_id", ""),
-                rd.get("matchup", ""),
-                rd.get("arena_name", ""),
-                rd["weekday"],
-                rd["geo_fig"],
-                rd["bcd_phase"],
-                rd["elem_pair"],
-                rd["polarity_lock"],
-                rd["astro_power_tier"],
-                f"#{prim['priority']} {prim['name']}" if prim else "—",
-                prim["predicted_dir"] if prim else "PENDING",
-                prim["win_rate_pct"] if prim else "",
-                prim["settled_count"] if prim else "",
-            ]
-            for ci, v in enumerate(vals_3, start=1):
-                cell = ws3.cell(row=r_idx, column=ci)
-                cell.value = str(v) if isinstance(v, str) else v
-                if ci in (2, 6, 7):
-                    cell.number_format = "@"
-                if prim:
-                    cell.fill = gold_fill
-                    if ci in (11, 12):
-                        cell.font = bold_font
-
-        # Sheet 4: NBA_Target_Game_And_Twins
+        # Sheet 3: NBA_Target_Game_And_Twins
         ws4 = wb.create_sheet(title="NBA_Target_Game_And_Twins")
         ws4.append([f"{SERVICE_CODE} — مشخصات مسابقه هدف و بازی‌های همزاد بدون نشت (Game_Date_ET < Target)"])
         ws4["A1"].font = Font(bold=True, size=13)

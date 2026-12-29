@@ -181,53 +181,6 @@ def fetch_google_sheet_readonly(
     raise RuntimeError(f"{hint} ({detail})")
 
 
-def fetch_google_sheet_with_fallback(
-    spreadsheet_url_or_id: str,
-    primary_tab: str,
-    primary_gid: Optional[str] = None,
-    fallback_tab: Optional[str] = None,
-    fallback_gid: Optional[str] = None,
-    timeout_sec: float = 90.0,
-) -> Tuple[List[List[str]], str, str]:
-    """
-    Strictly Read-Only fetch trying `primary_tab` (`NBA_113COL_UPLOADER_*`) first,
-    automatically falling back to `fallback_tab` (`NBA_94COL_*`) if the primary tab is unavailable.
-    Returns `(rows_2d, auth_source, resolved_tab_name)`.
-    """
-    p_tab = (primary_tab or "").strip()
-    f_tab = (fallback_tab or "").strip()
-    primary_err: Optional[Exception] = None
-    if p_tab:
-        try:
-            rows, auth_src = fetch_google_sheet_readonly(
-                spreadsheet_url_or_id,
-                p_tab,
-                gid=primary_gid,
-                timeout_sec=timeout_sec,
-            )
-            return rows, auth_src, p_tab
-        except Exception as exc:
-            primary_err = exc
-            if not f_tab or f_tab == p_tab:
-                raise
-    if f_tab:
-        try:
-            rows, auth_src = fetch_google_sheet_readonly(
-                spreadsheet_url_or_id,
-                f_tab,
-                gid=fallback_gid,
-                timeout_sec=timeout_sec,
-            )
-            return rows, f"{auth_src}_fallback", f_tab
-        except Exception as fb_exc:
-            if primary_err is not None:
-                raise RuntimeError(f"Primary tab '{p_tab}' failed ({primary_err}); Fallback tab '{f_tab}' failed ({fb_exc})") from fb_exc
-            raise
-    if primary_err is not None:
-        raise primary_err
-    raise ValueError("نام تب شیت (Sheet Tab Name) الزامی است.")
-
-
 def extract_parquet_game_meta(parquet_path: Path) -> List[Dict[str, Any]]:
     """Read row-aligned game metadata (`game_id`, `norm_date`, team tricodes, arena, tip-off times) from an existing 113-col Parquet."""
     if not parquet_path.exists():

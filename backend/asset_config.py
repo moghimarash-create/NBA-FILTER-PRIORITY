@@ -20,7 +20,6 @@ ASSET_NAME_EN: str = "NBA Basketball"
 
 SERVICE_CODE: str = "NBA-FILTER-PRIORITY"
 SERVICE_TITLE: str = "NBA Filter Priority"
-SERVICE_SLUG: str = "nba-filter-priority"
 
 DatasetMode = Literal["PLAYER_J1", "SCENARIO_C", "SCENARIO_B", "FULL_NAME", "TRICODE"]
 GematriaMode = DatasetMode
@@ -35,7 +34,6 @@ DATASET_MODES: Tuple[DatasetMode, ...] = (
 GEMATRIA_MODES: Tuple[DatasetMode, ...] = DATASET_MODES
 
 DEFAULT_DATASET_MODE: DatasetMode = "PLAYER_J1"
-DEFAULT_GEMATRIA_MODE: DatasetMode = DEFAULT_DATASET_MODE
 
 DIFFERENTIAL_DATASET_MODES: Tuple[DatasetMode, ...] = (
     "PLAYER_J1",
@@ -75,11 +73,8 @@ SCENARIO_C_PROFILE_NAME: str = "NBA · SCENARIO_C (تیم + استادیوم + �
 SCENARIO_B_PROFILE_NAME: str = "NBA · SCENARIO_B (تیم + استادیوم بدون افق)"
 FULLNAME_PROFILE_NAME: str = "NBA · FULL_NAME (نام کامل ۳۰ تیم · تک‌لایه)"
 TRICODE_PROFILE_NAME: str = "NBA · TRICODE (کد ۳حرفی ۳۰ تیم · تک‌لایه)"
-DEFAULT_PROFILE_NAME: str = PLAYER_J1_PROFILE_NAME
 
 DEFAULT_GOOGLE_SHEET_URL: str = ""
-DEFAULT_SHEET_TAB: str = ""
-AUTO_SYNC_SHEETS_DEFAULT: bool = False
 
 DEFAULT_PLAYER_J1_SHEET_TAB: str = "NBA_113COL_UPLOADER_PLAYER_J1"
 DEFAULT_SCENARIO_C_SHEET_TAB: str = "NBA_113COL_UPLOADER_SCENARIO_C"
@@ -206,9 +201,6 @@ KALSHI_ENABLED: bool = False
 
 # NBA Score Precision & Sanity Bounds (50 .. 250 points per team, integer scores)
 PRICE_DECIMALS: int = 0
-STRIKE_STEP_USD: float = 1.0
-WEEKLY_STRIKE_STEP_USD: float = 1.0
-
 MIN_VALID_PRICE_USD: float = 50.0
 MAX_VALID_PRICE_USD: float = 250.0
 
@@ -295,12 +287,6 @@ def profile_id_to_mode(profile_id: Optional[str]) -> DatasetMode:
     return DEFAULT_DATASET_MODE
 
 
-def round_asset_price(value: float) -> int | float:
-    """Round NBA score/margin according to `PRICE_DECIMALS = 0`."""
-    rv = round(float(value), PRICE_DECIMALS)
-    return int(rv) if PRICE_DECIMALS == 0 else rv
-
-
 def validate_nba_score(value: Optional[float]) -> Optional[float]:
     """
     Validate that an NBA team final score is finite and lies within
@@ -318,7 +304,3 @@ def validate_nba_score(value: Optional[float]) -> Optional[float]:
     if v < MIN_VALID_PRICE_USD or v > MAX_VALID_PRICE_USD:
         return None
     return float(round(v, PRICE_DECIMALS))
-
-
-# Backward-compatible alias for shared ingestion/schema helpers
-validate_silver_price = validate_nba_score

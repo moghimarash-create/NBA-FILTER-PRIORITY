@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from .nba_gematria import compute_game_degrees, english_gem, normalize_zodiac_deg
+from .nba_gematria import english_gem, normalize_zodiac_deg
 
 
 @dataclass(frozen=True)
@@ -646,18 +646,6 @@ def resolve_game_venue(
         is_neutral=bool(is_neutral),
         source="home_arena",
     )
-
-
-def get_matchup_gematria_both_modes(home_tricode: str, away_tricode: str) -> Dict[str, Dict[str, Any]]:
-    """Return locked `FULL_NAME` and `TRICODE` gematria & `(DEG1, DEG2, DEG3)` degrees for `away @ home`."""
-    home = resolve_nba_team(home_tricode)
-    away = resolve_nba_team(away_tricode)
-    full_deg = compute_game_degrees(home.full_name, away.full_name, mode="FULL_NAME")
-    tri_deg = compute_game_degrees(home.tricode, away.tricode, mode="TRICODE")
-    return {
-        "FULL_NAME": full_deg.to_dict(),
-        "TRICODE": tri_deg.to_dict(),
-    }
 
 
 def list_all_30_teams_audit() -> List[Dict[str, Any]]:

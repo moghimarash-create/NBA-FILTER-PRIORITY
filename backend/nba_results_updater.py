@@ -34,10 +34,8 @@ import pyarrow.parquet as pq
 
 from .asset_config import (
     CORE_PROFILE_IDS,
-    FULLNAME_PROFILE_ID,
     NBA_SCHEDULE_URL,
     NBA_SCOREBOARD_URL,
-    TRICODE_PROFILE_ID,
     validate_nba_score,
 )
 from .ingestion import normalize_nba_game_id_str, rows_to_parquet

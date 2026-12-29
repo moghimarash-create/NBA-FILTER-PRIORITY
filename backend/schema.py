@@ -7,15 +7,6 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Dict, List, Optional
 
-from .asset_config import (
-    ASSET_CODE,
-    ASSET_NAME_FA,
-    MAX_VALID_PRICE_USD,
-    MIN_VALID_PRICE_USD,
-    PRICE_DECIMALS,
-    validate_nba_score,
-)
-
 
 def index_to_excel_letter(idx_1based: int) -> str:
     """Convert 1-based column index (1..94) to Excel column letter (A..CP)."""
@@ -284,6 +275,17 @@ DIFFERENTIAL_SIGNED_COL_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# Post-hoc Step 4 twin-matching / percentile derived columns permanently blacklisted
+# from Priority Funnel steps and Chain Discovery across ALL 5 modes (`Astro_Power_Raw` col 85 is preserved).
+EXCLUDED_DISCOVERY_COLUMNS: frozenset[str] = frozenset(
+    {
+        "Astro_Power_Pct",
+        "Astro_Power_Tier",
+        "Match_Score_Pct",
+        "Twin_Result",
+    }
+)
+
 # Columns strictly excluded from chains & discovery in differential modes (difference-of-differences)
 DIFFERENTIAL_EXCLUDED_COL_KEYS: frozenset[str] = frozenset(
     {
@@ -351,7 +353,7 @@ KEY_GRID_COLUMNS: List[str] = [
     "Polarity_Lock",
     "Spread_C_vs_B",
     "Harmony_Ratio",
-    "Astro_Power_Pct",
+    "Astro_Power_Raw",
 ]
 
 

@@ -17,7 +17,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('SILVER-FILTER-PRIORITY ErrorBoundary caught:', error, info);
+    console.error('NBA-FILTER-PRIORITY ErrorBoundary caught:', error, info);
   }
 
   handleReset = () => {
