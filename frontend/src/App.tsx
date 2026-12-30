@@ -43,10 +43,10 @@ interface WorkingChainDraft {
 
 export const LOCKED_NBA_DIFF_BASE1_STEPS: ChainStep[] = [
   { col_key: 'Net_BCD_Total', mode: 'sign_range', tolerance: 0, enabled: true },
-  { col_key: 'BCD_Phase', mode: 'exact', tolerance: 0, enabled: true },
   { col_key: 'Channel_B_Score', mode: 'sign_range', tolerance: 0, enabled: true },
   { col_key: 'Channel_C_Score', mode: 'sign_range', tolerance: 0, enabled: true },
   { col_key: 'Net_Polarity', mode: 'sign_range', tolerance: 0, enabled: true },
+  { col_key: 'BCD_Phase', mode: 'exact', tolerance: 0, enabled: true },
   { col_key: 'Ruler_Sync', mode: 'exact', tolerance: 0, enabled: true },
 ];
 
@@ -1102,6 +1102,8 @@ export const App: React.FC = () => {
               handleSelectTargetGame(dt, gid);
               setActiveTab('auto');
             }}
+            onSyncSheets={handleSyncSheets}
+            isSyncingSheets={isSyncing}
           />
 
           {/* 1. Win/Loss Scorecard + Ordered Priority Column Chain Panel */}
@@ -1191,6 +1193,8 @@ export const App: React.FC = () => {
               onSelectTargetGame={handleSelectTargetGame}
               data={autoData}
               onCopyToManualFilters={handleCopyChainToManualFilters}
+              onSyncSheets={handleSyncSheets}
+              isSyncingSheets={isSyncing}
             />
           )}
 

@@ -43,8 +43,11 @@ TEAM_MATCHUP_REQUIRED_COLS: frozenset[str] = frozenset(
     }
 )
 
-# Team/Player differential columns eligible for the mandatory >= 2 early-step rule in differential modes
-# (strictly excluding Spread_C_vs_B and Spread_Regime).
+# R2 Rule: Strictly signed differential player/team columns (`sign_range`) required for all 3 early steps (1..3)
+# in differential modes (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`).
+DIFFERENTIAL_EARLY_SIGN_RANGE_COLS: frozenset[str] = DIFFERENTIAL_SIGNED_COL_KEYS
+
+# Team/Player differential columns (strictly excluding general sky/calendar columns and Spread_C_vs_B / Spread_Regime).
 DIFFERENTIAL_TEAM_PLAYER_COLS: frozenset[str] = frozenset(
     set(DIFFERENTIAL_SIGNED_COL_KEYS)
     | {
@@ -54,9 +57,6 @@ DIFFERENTIAL_TEAM_PLAYER_COLS: frozenset[str] = frozenset(
         "Channel_C_Sign",
         "Channel_D_Sign",
         "Polarity_Lock",
-        "Dom_Elem_1",
-        "Dom_Elem_2",
-        "Elem_Pair",
         "Interaction_Regime",
         "Hard_Soft_Regime",
         "Fast5_Polarity",

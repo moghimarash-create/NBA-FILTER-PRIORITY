@@ -23,6 +23,12 @@ import {
   WalkForwardWindowSummary,
 } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
+import {
+  ActionTiersHistoricalScorecard,
+  SlateOperationalFourCards,
+  SyncFreshnessBanner,
+  renderActionTierBadge,
+} from './KalshiOperationalCards';
 
 interface Props {
   datasetMode: DatasetMode;
@@ -36,6 +42,8 @@ interface Props {
   onDiscoverAndLockMode: (mode: DatasetMode | 'ALL') => void;
   isDiscovering?: boolean;
   onSelectGameForInspect: (date: string, gameId: string) => void;
+  onSyncSheets?: () => void;
+  isSyncingSheets?: boolean;
 }
 
 const ENGINE_OPTIONS: ReadonlyArray<{
@@ -46,9 +54,9 @@ const ENGINE_OPTIONS: ReadonlyArray<{
 }> = [
   {
     mode: 'HYBRID_ASTRO_FORM',
-    badge: 'پیش‌فرض ★',
+    badge: 'پیش‌فرض R1234 ★',
     title: 'HYBRID_ASTRO_FORM',
-    sub: 'ترکیب IDX_5_FORM + قیف متقارن ۹۴ ستونی',
+    sub: 'کالیبراسیون ۴ قانون R1234 (Train-Locked) + IDX_5_FORM',
   },
   {
     mode: 'PURE_ASTRO_94',
@@ -99,6 +107,8 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
   onDiscoverAndLockMode,
   isDiscovering = false,
   onSelectGameForInspect,
+  onSyncSheets,
+  isSyncingSheets = false,
 }) => {
   const modeMeta = DATASET_MODE_META[datasetMode];
   const windows: WalkForwardWindowSummary[] = dashboard?.windows || [];
@@ -438,6 +448,15 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
             </table>
           </div>
         )}
+
+        {dashboard?.has_data && (
+          <ActionTiersHistoricalScorecard
+            datasetMode={datasetMode}
+            trainSummary={dashboard.action_tiers_historical?.train_2022_26}
+            oosSummary={dashboard.action_tiers_historical?.season_2026_27}
+            tierUGuard={dashboard.tier_u_train_guard}
+          />
+        )}
       </CollapsibleBox>
 
       {/* Box 2: Upcoming PENDING Games Decision Desk (Tonight & Future Days in Tip-Off Order) */}
@@ -445,7 +464,7 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
         <CollapsibleBox
           storageKey="top_pending_decision_desk"
           defaultExpanded={true}
-          title={`🎯 میز تصمیم‌گیری بازی‌های آینده (PENDING امشب و روزهای بعد · پوشش ۱۰۰٪ · NO_TRADE = 0)`}
+          title={`🎯 میز تصمیم‌گیری بازی‌های آینده (PENDING امشب و روزهای بعد · پوشش ۱۰۰٪ · NO_TRADE = 0 + ۵ تایر عملیاتی Kalshi)`}
           icon={<Compass className="h-4 w-4 text-orange-600" />}
           summaryPills={
             <>
@@ -459,6 +478,14 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
           }
           bodyClassName="p-3.5 border-t border-slate-200/80 space-y-3"
         >
+          {/* Data & Injury Freshness Indicator + Sync Button */}
+          <SyncFreshnessBanner
+            datasetMode={datasetMode}
+            syncFreshness={dashboard.sync_freshness}
+            onSyncSheets={onSyncSheets}
+            isSyncingSheets={isSyncingSheets}
+          />
+
           {/* Pending Date Filter Pills */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -504,6 +531,12 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* 4 Scannable Operational Kalshi Cards for Selected Night */}
+          <SlateOperationalFourCards
+            baskets={dashboard.slate_operational_baskets}
+            onSelectGame={onSelectGameForInspect}
+          />
+
           {pendingGames.length === 0 ? (
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
               هیچ مسابقه PENDING در این تاریخ یافت نشد.
@@ -516,6 +549,9 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
                     <th className="py-2 px-2.5 text-right font-extrabold">زمان شروع و مسابقه</th>
                     <th className="py-2 px-2.5 text-center font-extrabold">جهت قطعی مدل</th>
                     <th className="py-2 px-2.5 text-center font-extrabold">سطح اطمینان</th>
+                    <th className="py-2 px-2.5 text-center font-extrabold">
+                      تایر عملیاتی Kalshi (Action_Tier)
+                    </th>
                     <th className="py-2 px-2.5 text-center font-extrabold">
                       Fair Prob% و قیمت منصفانه (¢)
                     </th>
@@ -533,6 +569,7 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
                     const isUp = g.predicted_dir === 'UP';
                     const f = g.idx_5_form;
                     const ast = g.astro_twins;
+                    const at = g.action_tier;
                     return (
                       <tr key={g.game_id} className="hover:bg-orange-50/30 transition-colors">
                         <td className="py-2.5 px-2.5">
@@ -578,6 +615,30 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
 
                         <td className="py-2.5 px-2.5 text-center">
                           {renderTierBadge(g.tier_key, g.tier_short_fa)}
+                        </td>
+
+                        <td className="py-2.5 px-2.5 text-center">
+                          <div className="flex flex-col items-center gap-0.5">
+                            {renderActionTierBadge(at)}
+                            {at?.action_tier_key === 'TIER_U' && (
+                              <span
+                                dir="ltr"
+                                className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-1.5 py-0.2 font-mono text-[10px] font-extrabold"
+                              >
+                                معکوس: {at.contrarian_team_tricode} ({at.upset_prob_pct}% · Max ≤{at.max_buy_cents}¢)
+                              </span>
+                            )}
+                            {at?.action_tier_key === 'TIER_H' && (
+                              <span className="rounded bg-rose-100 border border-rose-300 text-rose-900 px-1.5 py-0.2 text-[10px] font-extrabold">
+                                معکوس ممنوع! ({at.recommended_team_tricode})
+                              </span>
+                            )}
+                            {at && at.action_tier_key !== 'TIER_U' && at.action_tier_key !== 'TIER_H' && (
+                              <span className="text-[10px] text-slate-500 font-semibold max-w-[180px] leading-tight">
+                                {at.kalshi_guidance_fa}
+                              </span>
+                            )}
+                          </div>
                         </td>
 
                         <td className="py-2.5 px-2.5 text-center font-mono ltr-num">

@@ -1902,3 +1902,399 @@ def test_step4_excluded_discovery_columns_and_orphan_cache_cleanup(tmp_path: Pat
         for ch in reloaded["chains"]:
             assert {s["col_key"] for s in (ch.get("steps") or [])}.isdisjoint(EXCLUDED_DISCOVERY_COLUMNS)
 
+
+def test_r1234_calibration_r2_early_sky_ban_action_tiers_and_tier_u_guard(tmp_path: Path) -> None:
+    """
+    Production Verification Suite for:
+      1. Zero OOS leakage in `R1234` Train-only calibration (`Train < 2026-10-01`) & `/app/data` lock caching.
+      2. `R2` strict ban of `DIFFERENTIAL_EARLY_BANNED_SKY_COLS` in `steps[:3]` (strictly `sign_range` signed
+         differential columns in steps 1..3; general sky columns allowed only from step 4+) across
+         `PLAYER_J1`, `SCENARIO_C`, and `SCENARIO_B`.
+      3. `R1` centered Bayesian shrinkage equal-pool zero logit (`U == D => z_ast == 0.0`) & `R4` `tanh` saturation.
+      4. `NO_TRADE == 0` (`Tier 1 + Tier 2 + Tier 3 == 100%`) and exact 5-tier Kalshi partition (`sum(Action_Tiers) == N`).
+      5. Hard 4-Season `Train` Guard for `Tier U` (`TIER_U_GOLD ★` vs `TIER_U_SILVER`, automatic demotion to `TIER_X`).
+    """
+    import types
+
+    from backend.asset_config import DATASET_MODE_SPECS, DATASET_MODES
+    from backend.nba_autopsy_gates import DIFFERENTIAL_SIGNED_COL_KEYS
+    from backend.pregame_form_engine import (
+        ACTION_TIER_ORDER,
+        classify_kalshi_action_tier_for_game,
+        compute_shrunk_astro_logit,
+        compute_tanh_saturated_logit,
+        evaluate_tier_u_4season_train_guard,
+    )
+    from backend.schema import DIFFERENTIAL_EARLY_BANNED_SKY_COLS
+
+    # --- A. R1 & R4 exact mathematical invariants ---
+    assert compute_shrunk_astro_logit(0, 0, 30.0) == 0.0
+    assert compute_shrunk_astro_logit(14, 14, 30.0) == 0.0
+    assert compute_tanh_saturated_logit(0.0, 0.28) == 0.0
+    z_small_pool = compute_shrunk_astro_logit(4, 1, 30.0)
+    z_large_pool = compute_shrunk_astro_logit(40, 10, 30.0)
+    assert 0.0 < z_small_pool < z_large_pool
+    assert abs(compute_tanh_saturated_logit(5.0, 0.28)) <= 0.28 + 1e-9
+
+    # --- B. Hard 4-Season Train Guard unit verification (`N_train >= 50` & `Edge >= +2.5%` & zero OOS leakage) ---
+    # Case 1: Under-sampled Train (`N_train = 30 < 50`), even with huge OOS upset wins -> MUST reject to TIER_X!
+    n_tot_case1 = 80
+    ds_case1 = types.SimpleNamespace(
+        actual_dirs=["DOWN"] * n_tot_case1,  # Pure_Astro_Dir="DOWN" wins 100% of upsets
+    )
+    guard_small_n = evaluate_tier_u_4season_train_guard(
+        ds_case1,
+        train_positions=list(range(30)),  # N_train = 30 < 50
+        form_probs_up=[0.60] * n_tot_case1,  # Form_Dir = UP (60% < 65%)
+        astro_pred_dirs=["DOWN"] * n_tot_case1,
+        astro_fin_counts=[28] * n_tot_case1,
+        astro_raw_conf_pct=[62.0] * n_tot_case1,
+        astro_is_3of3=[True] * n_tot_case1,
+        oos_positions_for_audit_only=list(range(30, 80)),
+    )
+    assert guard_small_n["gold_active"] is False
+    assert guard_small_n["silver_active"] is False
+    assert guard_small_n["any_active"] is False
+    assert guard_small_n["status_code"] == "INACTIVE_ALL_TO_TIER_X"
+
+    # Rejected sub-branch MUST classify candidate game as TIER_X (never TIER_U)
+    demoted_info = classify_kalshi_action_tier_for_game(
+        form_prob_up=0.60,
+        pure_astro_dir="DOWN",
+        raw_purity_pct=62.0,
+        n_twins=28,
+        is_3of3=True,
+        model_prob_up=0.54,
+        model_pred_dir="UP",
+        model_tier_key="TIER_2",
+        home_tricode="NYK",
+        away_tricode="BOS",
+        home_full_name="New York Knicks",
+        away_full_name="Boston Celtics",
+        tier_u_guard=guard_small_n,
+    )
+    assert demoted_info["action_tier_key"] == "TIER_X"
+    assert demoted_info["is_contrarian"] is False
+
+    # Case 2: `N_train = 60 >= 50` with strong Train upset edge (`55% vs 40% Exp = +15% >= +2.5%`) in both H1 & H2:
+    # GOLD (`3/3`) passes, while SILVER (`2/3`) stays blocked by the LOSO silver guard and demotes to TIER_X!
+    n_train_c2 = 120
+    actual_c2 = []
+    is33_c2 = []
+    for idx in range(n_train_c2):
+        # Even indices: 3/3 GOLD (60 games, 33 wins = 55.0% > 40.0% expected -> +15.0% edge)
+        # Odd indices:  2/3 SILVER (60 games, 33 wins = 55.0%, still blocked by enforce_loso_silver_ban=True)
+        is_gold = (idx % 2 == 0)
+        is33_c2.append(is_gold)
+        half_pos = (idx // 2) % 30
+        actual_c2.append("DOWN" if half_pos < 17 else "UP")
+    ds_case2 = types.SimpleNamespace(actual_dirs=actual_c2)
+    guard_gold_ok = evaluate_tier_u_4season_train_guard(
+        ds_case2,
+        train_positions=list(range(n_train_c2)),
+        form_probs_up=[0.60] * n_train_c2,
+        astro_pred_dirs=["DOWN"] * n_train_c2,
+        astro_fin_counts=[30] * n_train_c2,
+        astro_raw_conf_pct=[63.5] * n_train_c2,
+        astro_is_3of3=is33_c2,
+    )
+    assert guard_gold_ok["gold_active"] is True
+    assert guard_gold_ok["silver_active"] is False
+    assert guard_gold_ok["status_code"] == "ONLY_GOLD_ACTIVE"
+
+    gold_game_tier = classify_kalshi_action_tier_for_game(
+        form_prob_up=0.59,
+        pure_astro_dir="DOWN",
+        raw_purity_pct=64.0,
+        n_twins=29,
+        is_3of3=True,
+        model_prob_up=0.53,
+        model_pred_dir="UP",
+        model_tier_key="TIER_3",
+        home_tricode="CLE",
+        away_tricode="PHX",
+        home_full_name="Cleveland Cavaliers",
+        away_full_name="Phoenix Suns",
+        tier_u_guard=guard_gold_ok,
+    )
+    assert gold_game_tier["action_tier_key"] == "TIER_U"
+    assert gold_game_tier["is_contrarian"] is True
+    assert gold_game_tier["contrarian_team_tricode"] == "PHX"
+    assert gold_game_tier["upset_fair_cents"] == 47
+    assert gold_game_tier["max_buy_cents"] == 43  # Upset_Fair_Cents - 4c
+
+    silver_game_demoted = classify_kalshi_action_tier_for_game(
+        form_prob_up=0.59,
+        pure_astro_dir="DOWN",
+        raw_purity_pct=64.0,
+        n_twins=29,
+        is_3of3=False,  # 2/3 SILVER -> must demote to TIER_X!
+        model_prob_up=0.53,
+        model_pred_dir="UP",
+        model_tier_key="TIER_3",
+        home_tricode="CLE",
+        away_tricode="PHX",
+        home_full_name="Cleveland Cavaliers",
+        away_full_name="Phoenix Suns",
+        tier_u_guard=guard_gold_ok,
+    )
+    assert silver_game_demoted["action_tier_key"] == "TIER_X"
+
+    # Verify TIER_H (divergent Tier 1 heavy form favorite -> contrarian forbidden) & UP >= 70% trap -> TIER_X
+    tier_h_info = classify_kalshi_action_tier_for_game(
+        form_prob_up=0.78,
+        pure_astro_dir="DOWN",
+        raw_purity_pct=65.0,
+        n_twins=30,
+        is_3of3=True,
+        model_prob_up=0.71,
+        model_pred_dir="UP",
+        model_tier_key="TIER_1",
+        home_tricode="OKC",
+        away_tricode="ATL",
+        home_full_name="Oklahoma City Thunder",
+        away_full_name="Atlanta Hawks",
+        tier_u_guard=guard_gold_ok,
+    )
+    assert tier_h_info["action_tier_key"] == "TIER_H"
+    assert tier_h_info["is_contrarian"] is False
+    assert tier_h_info["recommended_team_tricode"] == "OKC"
+
+    trap_up_info = classify_kalshi_action_tier_for_game(
+        form_prob_up=0.68,  # Form_Conf < 75%
+        pure_astro_dir="UP",
+        raw_purity_pct=73.0,  # Raw_Purity >= 70% on UP -> weak-form UP trap!
+        n_twins=26,
+        is_3of3=True,
+        model_prob_up=0.70,
+        model_pred_dir="UP",
+        model_tier_key="TIER_1",
+        home_tricode="BOS",
+        away_tricode="MIA",
+        home_full_name="Boston Celtics",
+        away_full_name="Miami Heat",
+        tier_u_guard=guard_gold_ok,
+    )
+    assert trap_up_info["action_tier_key"] == "TIER_X"
+
+    # --- C. End-to-End R2 Early Sky Ban, Zero OOS Leakage, and 5-Tier Partition across FastAPI ---
+    team_pairs = [
+        ("BOS", "LAL"),
+        ("NYK", "MIA"),
+        ("OKC", "DEN"),
+        ("CLE", "PHX"),
+        ("MIL", "CHI"),
+        ("DAL", "GSW"),
+    ]
+    games_all: List[NBAScheduledGameInput] = []
+    # 48 Train games across 4 seasons (< 2026-10-01, >= 40 so real L2 calibration persists on disk)
+    # + 8 OOS settled games (>= 2026-10-20) + 3 PENDING games on 2026-12-30
+    train_season_starts = [
+        dt.date(2022, 11, 2),
+        dt.date(2023, 11, 2),
+        dt.date(2024, 11, 2),
+        dt.date(2025, 11, 2),
+    ]
+    gid_seq = 1
+    for s_idx, s_start in enumerate(train_season_starts):
+        for k in range(12):
+            h_tri, a_tri = team_pairs[(s_idx + k) % len(team_pairs)]
+            g_dt = s_start + dt.timedelta(days=k * 4)
+            h_win = ((s_idx + k) % 2 == 0)
+            games_all.append(
+                NBAScheduledGameInput(
+                    game_id=f"0022{s_idx + 2}00{gid_seq:03d}",
+                    home_tricode=h_tri,
+                    away_tricode=a_tri,
+                    start_time_utc=dt.datetime(g_dt.year, g_dt.month, g_dt.day, 23, 30, tzinfo=dt.timezone.utc),
+                    game_date_et=g_dt,
+                    game_status=3,
+                    game_status_text="Final",
+                    home_score=118 if h_win else 101,
+                    away_score=104 if h_win else 115,
+                )
+            )
+            gid_seq += 1
+
+    for k in range(8):
+        h_tri, a_tri = team_pairs[k % len(team_pairs)]
+        g_dt = dt.date(2026, 11, 3) + dt.timedelta(days=k * 6)
+        h_win = (k % 3 != 0)
+        games_all.append(
+            NBAScheduledGameInput(
+                game_id=f"0022600{800 + k:03d}",
+                home_tricode=h_tri,
+                away_tricode=a_tri,
+                start_time_utc=dt.datetime(g_dt.year, g_dt.month, g_dt.day, 23, 30, tzinfo=dt.timezone.utc),
+                game_date_et=g_dt,
+                game_status=3,
+                game_status_text="Final",
+                home_score=119 if h_win else 102,
+                away_score=106 if h_win else 114,
+            )
+        )
+
+    for k in range(3):
+        h_tri, a_tri = team_pairs[(k + 2) % len(team_pairs)]
+        games_all.append(
+            NBAScheduledGameInput(
+                game_id=f"0022600{910 + k:03d}",
+                home_tricode=h_tri,
+                away_tricode=a_tri,
+                start_time_utc=dt.datetime(2026, 12, 31, k, 0, tzinfo=dt.timezone.utc),
+                game_date_et=dt.date(2026, 12, 30),
+                game_status=1,
+                game_status_text="7:30 pm ET",
+                home_score=None,
+                away_score=None,
+            )
+        )
+
+    base_rows, base_meta = build_94col_dataset_for_games(games_all, mode="FULL_NAME")
+    col_idx = {c.col_key: c.index - 1 for c in COLUMNS_94}
+
+    app = create_app(data_dir=tmp_path)
+    storage: StorageManager = app.state.storage
+
+    def _write_mode_parquets(flip_oos: bool = False) -> None:
+        for m_idx, mode in enumerate(DATASET_MODES):
+            spec = DATASET_MODE_SPECS[mode]
+            m_rows = [list(r) for r in base_rows]
+            m_meta = [dict(mm) for mm in base_meta]
+            for r_i in range(1, len(m_rows)):
+                row_date = games_all[r_i - 1].game_date_et.isoformat()
+                act = m_rows[r_i][col_idx["Actual_Dir"]]
+                if flip_oos and row_date >= "2026-10-01" and act in ("UP", "DOWN"):
+                    act = "DOWN" if act == "UP" else "UP"
+                    m_rows[r_i][col_idx["Actual_Dir"]] = act
+                    m_rows[r_i][col_idx["Open_Price"]] = "115" if act == "DOWN" else "102"
+                    m_rows[r_i][col_idx["Close_Price"]] = "102" if act == "DOWN" else "115"
+                    m_rows[r_i][col_idx["Price_Change"]] = "-13" if act == "DOWN" else "13"
+                    m_rows[r_i][col_idx["DAILY PRIC"]] = "-13" if act == "DOWN" else "13"
+                is_up = (act == "UP")
+                # Poison general sky columns (`DAY`, `Ruler_Sync`) with 100% correlation to prove R2 still bans them in steps 1..3!
+                m_rows[r_i][col_idx["DAY"]] = "Wednesday" if is_up else "Thursday"
+                m_rows[r_i][col_idx["Ruler_Sync"]] = "Aligned" if is_up else "Cross"
+                if spec["is_differential"]:
+                    sgn = 1.0 if is_up else -1.0
+                    m_rows[r_i][col_idx["Net_Polarity"]] = f"{sgn * (4.5 + m_idx + (r_i % 3)):.2f}"
+                    m_rows[r_i][col_idx["Channel_D_Score"]] = f"{sgn * (3.5 + m_idx):.2f}"
+                    m_rows[r_i][col_idx["Channel_B_Score"]] = f"{sgn * (5.5 + m_idx):.2f}"
+                    m_rows[r_i][col_idx["Channel_C_Score"]] = f"{sgn * (4.0 + m_idx):.2f}"
+                    m_rows[r_i][col_idx["Friend_Weight"]] = f"{sgn * (3.2 + (r_i % 2)):.2f}"
+                    m_rows[r_i][col_idx["Opposite_Pct"]] = f"{-sgn * (2.4 + (r_i % 2)):.2f}"
+                    m_rows[r_i][col_idx["Yin_Score"]] = f"{sgn * (2.8 + m_idx):.2f}"
+                    m_rows[r_i][col_idx["Outer5_Net"]] = f"{sgn * (3.6 + (r_i % 4)):.2f}"
+            rows_to_parquet(
+                m_rows,
+                storage.parquet_path(spec["profile_id"]),
+                source_label=f"r1234-test:{mode}",
+                game_meta_list=m_meta,
+                dataset_mode=mode,
+            )
+
+    _write_mode_parquets(flip_oos=False)
+
+    with TestClient(app) as client:
+        disc_1 = client.post(
+            "/api/optimizer/discover-lock",
+            json={"mode": "ALL", "min_samples": 3, "max_steps": 5},
+        ).json()
+        assert disc_1["ok"] is True
+        assert disc_1["selection_bias"] == 0
+
+        # 1. Verify R2 strict ban in steps 1..3 for ALL 3 differential modes (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`)
+        for diff_mode in ("PLAYER_J1", "SCENARIO_C", "SCENARIO_B"):
+            ch_state = client.get(f"/api/priority-chains?timeframe={diff_mode}").json()
+            for ch in ch_state["chains"]:
+                if ch.get("is_ensemble") or ch.get("is_empty"):
+                    continue
+                steps = ch.get("steps") or []
+                assert len(steps) >= 3
+                for st_idx, st in enumerate(steps[:3], start=1):
+                    ck = st["col_key"]
+                    assert ck not in DIFFERENTIAL_EARLY_BANNED_SKY_COLS, (
+                        f"R2 violation in {diff_mode} chain {ch['id']} step {st_idx}: banned sky col {ck}!"
+                    )
+                    assert ck in DIFFERENTIAL_SIGNED_COL_KEYS, (
+                        f"R2 violation in {diff_mode} chain {ch['id']} step {st_idx}: non-differential col {ck}!"
+                    )
+                    assert st["mode"] == "sign_range", (
+                        f"R2 violation in {diff_mode} chain {ch['id']} step {st_idx}: expected sign_range, got {st['mode']}!"
+                    )
+
+        # 2. Verify walkforward-dashboard & nightly-board 100% coverage (`NO_TRADE == 0`) & 5-Tier partition (`sum == N`)
+        dash_before = client.get(
+            "/api/nba/walkforward-dashboard?dataset_mode=PLAYER_J1&decision_engine_mode=HYBRID_ASTRO_FORM"
+        ).json()
+        assert dash_before["ok"] is True
+        assert dash_before["no_trade_count"] == 0
+        assert dash_before["coverage_pct"] == 100.0
+        assert dash_before["hybrid_calibration"]["architecture"] == "R1234_V1"
+
+        for win_key in ("train_2022_26", "season_2026_27"):
+            act_win = dash_before["action_tiers_historical"][win_key]
+            sum_tiers = sum(act_win["tiers"][k]["total"] for k in ACTION_TIER_ORDER)
+            assert sum_tiers == act_win["n_settled"] == act_win["tier_sum_check"]
+
+        baskets = dash_before["slate_operational_baskets"]
+        assert baskets["slate_date"] == "2026-12-30"
+        assert baskets["total_games"] == 3
+        assert (
+            baskets["combo_basket"]["total_count"]
+            + baskets["tier_h_basket"]["count"]
+            + baskets["tier_u_basket"]["count"]
+            + baskets["tier_x_basket"]["count"]
+            == baskets["total_games"]
+        )
+
+        nb = client.get("/api/nba/nightly-board?target_date=2026-12-30&dataset_mode=PLAYER_J1").json()
+        assert nb["ok"] is True
+        kov = nb["kalshi_operational_view"]
+        assert kov["dataset_mode"] == "PLAYER_J1"
+        assert kov["slate_operational_baskets"]["partition_sum_check"] == 3
+
+        # Snapshot Train-locked R1234 calibration stored on `/app/data/priority_chains_player_j1.json`
+        cal_locked_before = storage.load_mode_r1234_calibration("PLAYER_J1")
+        assert cal_locked_before is not None
+
+        # 3. Flip 100% of Blind OOS (`>= 2026-10-01`) outcomes and re-run discover-lock & evaluation:
+        #    Every single R1234 Train parameter & locked chain MUST remain 100% IDENTICAL (zero OOS leakage)!
+        _write_mode_parquets(flip_oos=True)
+        app.state.decision_coordinator.invalidate("PLAYER_J1")
+        disc_2 = client.post(
+            "/api/optimizer/discover-lock",
+            json={"mode": "PLAYER_J1", "min_samples": 3, "max_steps": 5},
+        ).json()
+        assert disc_2["ok"] is True
+        cal_locked_after = storage.load_mode_r1234_calibration("PLAYER_J1")
+        assert cal_locked_after is not None
+        for invariant_key in (
+            "train_lock_signature",
+            "k_star",
+            "c_star",
+            "intercept",
+            "w_form",
+            "w_astro_33",
+            "w_astro_23",
+            "train_q33_margin",
+            "train_q67_margin",
+        ):
+            assert cal_locked_before[invariant_key] == cal_locked_after[invariant_key], (
+                f"OOS leakage detected in {invariant_key}!"
+            )
+        dash_after = client.get(
+            "/api/nba/walkforward-dashboard?dataset_mode=PLAYER_J1&decision_engine_mode=HYBRID_ASTRO_FORM"
+        ).json()
+        assert dash_before["hybrid_calibration"] == dash_after["hybrid_calibration"]
+        assert dash_before["tier_thresholds_locked"] == dash_after["tier_thresholds_locked"]
+        assert (
+            dash_before["tier_u_train_guard"]["gold_active"]
+            == dash_after["tier_u_train_guard"]["gold_active"]
+        )
+        assert (
+            dash_before["tier_u_train_guard"]["thresholds_audit"]["theta_065"]["TIER_U_GOLD"]["train"]
+            == dash_after["tier_u_train_guard"]["thresholds_audit"]["theta_065"]["TIER_U_GOLD"]["train"]
+        )
+
+

@@ -982,6 +982,64 @@ class StorageManager:
             "chains": full_chains,
             "active_chain_id": active_obj["id"],
             "active_chain": active_obj,
+            "r1234_calibration": state.get("r1234_calibration") if isinstance(state.get("r1234_calibration"), dict) else None,
+        }
+
+    def load_mode_r1234_calibration(self, mode: str) -> Optional[Dict[str, Any]]:
+        """Load cached Train-locked R1234 calibration parameters for `mode` from `/app/data/priority_chains_<slug>.json`."""
+        m = normalize_dataset_mode(mode)
+        m_file = self.mode_chains_file(m)
+        try:
+            with open(m_file, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            if isinstance(state, dict) and isinstance(state.get("r1234_calibration"), dict):
+                return copy.deepcopy(state["r1234_calibration"])
+        except Exception:
+            pass
+        return None
+
+    def save_mode_r1234_calibration(self, mode: str, calibration_payload: Dict[str, Any]) -> None:
+        """Atomically persist Train-locked (`Game_Date_ET < 2026-10-01`) R1234 calibration & Tier U guard on `/app/data/`."""
+        from .smart_narrowing import PRIORITY_CHAINS_SCHEMA_VERSION
+
+        m = normalize_dataset_mode(mode)
+        m_file = self.mode_chains_file(m)
+        try:
+            with open(m_file, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            if not isinstance(state, dict):
+                state = {}
+        except Exception:
+            state = {}
+        state.setdefault("schema_version", PRIORITY_CHAINS_SCHEMA_VERSION)
+        state["dataset_mode"] = m
+        state["r1234_calibration"] = copy.deepcopy(calibration_payload)
+        self._write_json_atomic(m_file, state)
+
+    def get_mode_sync_freshness(self, mode: str, profile_id: Optional[str] = None) -> Dict[str, Any]:
+        """Return exact last Google Sheets sync timestamp & tab metadata for `mode`."""
+        m = normalize_dataset_mode(mode)
+        sheets_cfg = self.load_sheets_config()
+        per_mode = dict(sheets_cfg.get("per_mode_sync") or {})
+        m_sync = dict(per_mode.get(m) or {})
+        last_ts = m_sync.get("last_synced_at") or sheets_cfg.get("last_synced_at")
+        last_src = m_sync.get("source") or sheets_cfg.get("last_sync_source")
+        used_tab = m_sync.get("used_tab") or sheets_cfg.get(_MODE_TAB_KEY_MAP[m]) or DATASET_MODE_SPECS[m]["primary_tab"]
+        if not last_ts:
+            try:
+                prof = self.get_profile(profile_id=profile_id, mode=m)
+                last_ts = prof.get("last_synced_at")
+                last_src = last_src or prof.get("last_sync_source")
+            except Exception:
+                pass
+        return {
+            "dataset_mode": m,
+            "last_synced_at": last_ts,
+            "last_sync_source": last_src,
+            "sheet_tab": used_tab,
+            "pre_tipoff_reminder_fa": (
+                "۳۰ تا ۴۵ دقیقه پیش از شروع مسابقات، ابتدا راستر/مصدومان را در پایپ‌لاین بروزرسانی و سپس سینک شیت را بزنید"
+            ),
         }
 
     def load_chains_state(self, timeframe: str = DEFAULT_DATASET_MODE) -> Dict[str, Any]:
@@ -1012,6 +1070,7 @@ class StorageManager:
             "active_chain": cur_bundle["active_chain"],
             "chains": cur_bundle["chains"],
             "all_chains": all_chains,
+            "r1234_calibration": cur_bundle.get("r1234_calibration"),
         }
 
     def _save_single_mode_chains_file(
@@ -1019,20 +1078,21 @@ class StorageManager:
         mode: DatasetMode,
         active_chain_id: str,
         chains: List[Dict[str, Any]],
+        r1234_calibration: Optional[Dict[str, Any]] = None,
     ) -> None:
         from .smart_narrowing import PRIORITY_CHAINS_SCHEMA_VERSION
 
         m = normalize_dataset_mode(mode)
         normalized = self._normalize_and_order_mode_chains(m, chains)
-        self._write_json_atomic(
-            self.mode_chains_file(m),
-            {
-                "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
-                "dataset_mode": m,
-                "active_chain_id": active_chain_id,
-                "chains": normalized,
-            },
-        )
+        payload: Dict[str, Any] = {
+            "schema_version": PRIORITY_CHAINS_SCHEMA_VERSION,
+            "dataset_mode": m,
+            "active_chain_id": active_chain_id,
+            "chains": normalized,
+        }
+        if r1234_calibration is not None:
+            payload["r1234_calibration"] = copy.deepcopy(r1234_calibration)
+        self._write_json_atomic(self.mode_chains_file(m), payload)
 
     def save_chain_or_activate(
         self,

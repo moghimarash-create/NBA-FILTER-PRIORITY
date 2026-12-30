@@ -294,6 +294,46 @@ DIFFERENTIAL_EXCLUDED_COL_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# R2 Rule: General calendar & sky columns strictly banned from early steps 1..3 in differential modes
+# (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`), allowed only from step 4+ so steps 1..3 come exclusively
+# from signed player/team differential predictors (`DIFFERENTIAL_SIGNED_COL_KEYS` with `sign_range`).
+DIFFERENTIAL_EARLY_BANNED_SKY_COLS: frozenset[str] = frozenset(
+    {
+        "DAY",
+        "Weekday",
+        "Is_Same_Weekday",
+        "ELE-P-1",
+        "ELE-P-2",
+        "ELE-P-3",
+        "ELE-P-4",
+        "ELE-FINAL-1",
+        "ELE-FINAL-2",
+        "ELE-FINAL-3",
+        "ELE-FINAL-4",
+        "ELE-PRIM-1",
+        "ELE-PRIM-2",
+        "ELE-PRIM-3",
+        "ELE-PRIM-4",
+        "GEO-FIG",
+        "Elem_Pair",
+        "Dom_Elem_1",
+        "Dom_Elem_2",
+        "Day_Ruler",
+        "Hour17_Ruler",
+        "Ruler_Elem",
+        "Ruler_Polarity",
+        "Ruler_Sync",
+        "Retro_Count",
+        "Velocity_Regime",
+        "Sun_Pol",
+        "Moon_Pol",
+        "Mercury_Pol",
+        "Venus_Pol",
+        "Mars_Pol",
+        "Fast5_Dom_Elem",
+    }
+)
+
 BY_INDEX: Dict[int, ColumnSpec] = {c.index: c for c in COLUMNS_94}
 BY_INDEX[NET_BCD_TOTAL_SPEC.index] = NET_BCD_TOTAL_SPEC
 BY_KEY: Dict[str, ColumnSpec] = {}

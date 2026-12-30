@@ -1300,6 +1300,7 @@ export interface NightlySignalBoardResponse {
     }
   >;
   games: NightlyBoardGameRow[];
+  kalshi_operational_view?: KalshiOperationalView;
   query_ms: number;
 }
 
@@ -1745,6 +1746,170 @@ export interface SingleEngineGameVerdict {
   outcome: 'WIN' | 'LOSS' | 'PENDING';
 }
 
+export type ActionTierKey = 'COMBO_CORE' | 'COMBO_PLUS' | 'TIER_H' | 'TIER_U' | 'TIER_X';
+
+export interface GameActionTierInfo {
+  action_tier_key: ActionTierKey;
+  short_fa: string;
+  label_fa: string;
+  kalshi_role_fa: string;
+  kalshi_guidance_fa: string;
+  badge_tone: string;
+  is_combo_leg: boolean;
+  is_contrarian: boolean;
+  is_skip: boolean;
+  form_dir: 'UP' | 'DOWN';
+  form_conf_pct: number;
+  pure_astro_dir: 'UP' | 'DOWN';
+  form_astro_aligned: boolean;
+  recommended_dir: 'UP' | 'DOWN';
+  recommended_team_tricode: string;
+  recommended_team_full_name: string;
+  contrarian_subbranch?: 'TIER_U_GOLD' | 'TIER_U_SILVER' | null;
+  contrarian_dir?: 'UP' | 'DOWN' | null;
+  contrarian_team_tricode?: string | null;
+  contrarian_team_full_name?: string | null;
+  upset_prob_pct?: number | null;
+  upset_fair_cents?: number | null;
+  max_buy_cents?: number | null;
+  skip_reason_fa?: string | null;
+}
+
+export interface ActionTierHistoricalRow {
+  action_tier_key: ActionTierKey;
+  short_fa: string;
+  label_fa: string;
+  kalshi_role_fa: string;
+  badge_tone: string;
+  is_contrarian: boolean;
+  is_skip: boolean;
+  direction_basis: 'MODEL_DIRECT' | 'CONTRARIAN_UNDERDOG' | 'SKIP_COUNTERFACTUAL_MODEL';
+  total: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  share_pct: number;
+  avg_per_night: number;
+}
+
+export interface ActionTierWindowSummary {
+  window_key: string;
+  title_fa: string;
+  n_settled: number;
+  unique_nights: number;
+  tier_sum_check: number;
+  tiers: Record<ActionTierKey, ActionTierHistoricalRow>;
+}
+
+export interface TierUThresholdSplitAudit {
+  n: number;
+  wins: number;
+  losses: number;
+  actual_upset_win_pct: number;
+  expected_underdog_win_pct: number;
+  edge_pct: number;
+  fair_unit_roi: number;
+}
+
+export interface TierUTrainGuardSummary {
+  train_cutoff_date: string;
+  train_games_evaluated: number;
+  locked_theta_form: number;
+  min_train_samples: number;
+  min_train_edge_pct: number;
+  min_twins: number;
+  max_raw_purity_pct: number;
+  gold_active: boolean;
+  silver_active: boolean;
+  any_active: boolean;
+  status_code: string;
+  verdict_fa: string;
+  gold_train_h1_edge_pct?: number;
+  gold_train_h2_edge_pct?: number;
+  thresholds_audit: Record<
+    string,
+    {
+      theta_form: number;
+      TIER_U_GOLD: { train: TierUThresholdSplitAudit; oos: TierUThresholdSplitAudit };
+      TIER_U_SILVER: { train: TierUThresholdSplitAudit; oos: TierUThresholdSplitAudit };
+    }
+  >;
+  leak_free_4season_loso_reference?: Record<string, unknown>;
+}
+
+export interface CoreMultiComboFairSummary {
+  leg_count: number;
+  legs: Array<{
+    game_id: string;
+    matchup: string;
+    recommended_team_tricode: string;
+    predicted_dir: 'UP' | 'DOWN';
+    fair_prob_pct: number;
+    fair_cents: number;
+  }>;
+  combined_fair_prob_pct: number;
+  combined_fair_cents: number;
+  breakeven_decimal_odds: number | null;
+}
+
+export interface SlateOperationalBaskets {
+  slate_date: string | null;
+  total_games: number;
+  partition_sum_check: number;
+  combo_basket: {
+    title_fa: string;
+    subtitle_fa: string;
+    core_count: number;
+    plus_count: number;
+    total_count: number;
+    core_games: GameDecisionCard[];
+    plus_games: GameDecisionCard[];
+    core_2leg: CoreMultiComboFairSummary | null;
+    core_3leg: CoreMultiComboFairSummary | null;
+  };
+  tier_h_basket: {
+    title_fa: string;
+    subtitle_fa: string;
+    count: number;
+    games: GameDecisionCard[];
+  };
+  tier_u_basket: {
+    title_fa: string;
+    subtitle_fa: string;
+    is_guard_active: boolean;
+    gold_active: boolean;
+    silver_active: boolean;
+    count: number;
+    games: GameDecisionCard[];
+  };
+  tier_x_basket: {
+    title_fa: string;
+    subtitle_fa: string;
+    count: number;
+    games: GameDecisionCard[];
+  };
+}
+
+export interface SyncFreshnessMeta {
+  dataset_mode: DatasetMode;
+  last_synced_at: string | null;
+  last_sync_source?: string | null;
+  sheet_tab?: string | null;
+  pre_tipoff_reminder_fa?: string;
+}
+
+export interface KalshiOperationalView {
+  dataset_mode: DatasetMode;
+  decision_engine_mode: DecisionEngineMode;
+  target_date: string;
+  sync_freshness: SyncFreshnessMeta;
+  hybrid_calibration: Record<string, unknown>;
+  tier_u_train_guard: TierUTrainGuardSummary;
+  slate_operational_baskets: SlateOperationalBaskets;
+  action_tiers_historical: Record<string, ActionTierWindowSummary>;
+  games: GameDecisionCard[];
+}
+
 export interface GameDecisionCard extends SingleEngineGameVerdict {
   game_id: string;
   row_order: number;
@@ -1763,6 +1928,7 @@ export interface GameDecisionCard extends SingleEngineGameVerdict {
   away_score: number | null;
   home_score: number | null;
   margin: number | null;
+  action_tier?: GameActionTierInfo;
   idx_5_form: Idx5FormGameMeta;
   astro_twins: {
     astro_predicted_dir: 'UP' | 'DOWN';
@@ -1770,6 +1936,8 @@ export interface GameDecisionCard extends SingleEngineGameVerdict {
     down_twins: number;
     total_twins: number;
     raw_purity_pct: number;
+    shrunk_logit_z_ast?: number;
+    saturated_logit_z_sat?: number;
     agree_count: number;
     total_members: number;
     vote_label: string;
@@ -1800,6 +1968,7 @@ export interface WalkForwardDashboardResponse {
   decision_engine_spec: DecisionEngineSpecItem;
   all_engine_specs: DecisionEngineSpecItem[];
   train_cutoff_date: string;
+  sync_freshness?: SyncFreshnessMeta;
   total_rows?: number;
   settled_rows?: number;
   pending_rows?: number;
@@ -1815,6 +1984,9 @@ export interface WalkForwardDashboardResponse {
   };
   idx5_calibration?: Record<string, unknown>;
   hybrid_calibration?: Record<string, unknown>;
+  tier_u_train_guard?: TierUTrainGuardSummary;
+  action_tiers_historical?: Record<string, ActionTierWindowSummary>;
+  slate_operational_baskets?: SlateOperationalBaskets;
   active_chain_id?: string;
   active_chain_name?: string;
   ref3_ensemble_id?: string;

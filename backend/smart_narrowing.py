@@ -49,6 +49,7 @@ from .schema import (
     COLUMNS_94,
     CORE_3X3_COLUMNS,
     DERIVED_COLUMNS,
+    DIFFERENTIAL_EARLY_BANNED_SKY_COLS,
     DIFFERENTIAL_EXCLUDED_COL_KEYS,
     DIFFERENTIAL_SIGNED_COL_KEYS,
     EXCLUDED_DISCOVERY_COLUMNS,
@@ -74,7 +75,7 @@ PERSIAN_WEEKDAY_LABELS: Dict[str, str] = {
     "SUNDAY": "یکشنبه (Sun)",
 }
 
-PRIORITY_CHAINS_SCHEMA_VERSION = 9
+PRIORITY_CHAINS_SCHEMA_VERSION = 10
 
 
 def classify_sign_bin_5(val: Optional[float], q50: float) -> str:
@@ -122,7 +123,7 @@ def _build_differential_default_chains(mode: DatasetMode) -> List[Dict[str, Any]
     """
     Build locked default Base 1..5 Priority Chains for differential modes (`PLAYER_J1`, `SCENARIO_C`, `SCENARIO_B`):
     - Zero `Spread_C_vs_B` and zero `Spread_Regime` (replaced by `Net_BCD_Total` + `BCD_Phase`).
-    - Symmetric sign-preserving `sign_range` on all signed differential features.
+    - R2 Rule: Steps 1..3 strictly signed differential predictors (`sign_range`), general sky columns only from Step 4+.
     """
     spec = DATASET_MODE_SPECS[mode]
     slug_dash = spec["slug"].replace("_", "-")
@@ -137,17 +138,17 @@ def _build_differential_default_chains(mode: DatasetMode) -> List[Dict[str, Any]
             "is_discovery_slot": False,
             "is_empty": False,
             "slot_type": "builtin",
-            "name": f"فرمول پایه ۱ · تفاضل متقارن {mode} (Net_BCD_Total ← BCD_Phase ← Polarity_Lock ← Channel_B ← Channel_C ← Ruler_Sync)",
+            "name": f"فرمول پایه ۱ · تفاضل متقارن {mode} (Net_BCD_Total ← Channel_B ← Channel_C ← Net_Polarity ← BCD_Phase ← Ruler_Sync)",
             "method_badge": f"NBA-{badge_tag}-BASE1",
             "order_mode": "priority",
             "min_samples": 5,
             "max_cap": None,
             "steps": [
                 {"col_key": "Net_BCD_Total", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
-                {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
-                {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
                 {"col_key": "Channel_B_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
                 {"col_key": "Channel_C_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Net_Polarity", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
                 {"col_key": "Ruler_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
             ],
         },
@@ -203,7 +204,7 @@ def _build_differential_default_chains(mode: DatasetMode) -> List[Dict[str, Any]
             "is_discovery_slot": False,
             "is_empty": False,
             "slot_type": "builtin",
-            "name": "فرمول پایه ۴ · عناصر تفاضلی و شکل رمل (Fire_Score ← Air_Score ← GEO-FIG ← Water_Score ← Earth_Score)",
+            "name": "فرمول پایه ۴ · عناصر تفاضلی و شکل رمل (Fire_Score ← Air_Score ← Water_Score ← Earth_Score ← GEO-FIG)",
             "method_badge": f"NBA-{badge_tag}-ELEM",
             "order_mode": "priority",
             "min_samples": 5,
@@ -211,9 +212,9 @@ def _build_differential_default_chains(mode: DatasetMode) -> List[Dict[str, Any]
             "steps": [
                 {"col_key": "Fire_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
                 {"col_key": "Air_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
-                {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
                 {"col_key": "Water_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
                 {"col_key": "Earth_Score", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "GEO-FIG", "mode": "exact", "tolerance": 0.0, "enabled": True},
                 {"col_key": "Dom_Elem_1", "mode": "exact", "tolerance": 0.0, "enabled": True},
             ],
         },
@@ -225,18 +226,18 @@ def _build_differential_default_chains(mode: DatasetMode) -> List[Dict[str, Any]
             "is_discovery_slot": False,
             "is_empty": False,
             "slot_type": "builtin",
-            "name": "فرمول پایه ۵ · فاز BCD و قدرت نجومی تفاضلی (DAY ← BCD_Phase ← Net_BCD_Total ← Polarity_Lock ← Astro_Power_Raw)",
+            "name": "فرمول پایه ۵ · قدرت نجومی تفاضلی و فاز BCD (Astro_Power_Raw ← Net_BCD_Total ← Outer5_Net ← BCD_Phase ← Polarity_Lock ← DAY)",
             "method_badge": f"NBA-{badge_tag}-ASTRO",
             "order_mode": "priority",
             "min_samples": 5,
             "max_cap": None,
             "steps": [
-                {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
-                {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
-                {"col_key": "Net_BCD_Total", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
-                {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
                 {"col_key": "Astro_Power_Raw", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
-                {"col_key": "Fast_Outer_Sync", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Net_BCD_Total", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Outer5_Net", "mode": "sign_range", "tolerance": 0.0, "enabled": True},
+                {"col_key": "BCD_Phase", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "Polarity_Lock", "mode": "exact", "tolerance": 0.0, "enabled": True},
+                {"col_key": "DAY", "mode": "exact", "tolerance": 0.0, "enabled": True},
             ],
         },
     ]
@@ -1940,10 +1941,14 @@ class SmartNarrowingEngine:
 
         final_pool_mask = union_mask if pool_mode == "union" else (aligned_mask if aligned_mask != 0 else union_mask)
         final_pool_mask &= initial_pool_mask
+        union_bounded_mask = union_mask & initial_pool_mask
 
         final_n = final_pool_mask.bit_count()
         up_c = (final_pool_mask & idx_ds.up_mask).bit_count()
         dn_c = final_n - up_c
+        union_fin_n = union_bounded_mask.bit_count()
+        union_up_c = (union_bounded_mask & idx_ds.up_mask).bit_count()
+        union_dn_c = union_fin_n - union_up_c
         dedup_removed = max(0, raw_included_sum - final_n)
         total_members = len(raw_evals)
         agree_cnt = up_votes if pred_dir == "UP" else down_votes
@@ -1955,6 +1960,9 @@ class SmartNarrowingEngine:
                 "up_count": up_c,
                 "down_count": dn_c,
                 "final_count": final_n,
+                "union_up_count": union_up_c,
+                "union_down_count": union_dn_c,
+                "union_final_count": union_fin_n,
                 "predicted_dir": pred_dir,
                 "tie_broken_by": tie_broken_by,
                 "up_votes": up_votes,
@@ -2091,6 +2099,9 @@ class SmartNarrowingEngine:
             "up_count": up_c,
             "down_count": dn_c,
             "final_count": final_n,
+            "union_up_count": union_up_c,
+            "union_down_count": union_dn_c,
+            "union_final_count": union_fin_n,
             "predicted_dir": pred_dir,
             "tie_broken_by": tie_broken_by,
             "up_votes": up_votes,
@@ -4790,7 +4801,7 @@ class SmartNarrowingEngine:
         init_preds: Optional[List[int]] = None
         init_confs: Optional[List[float]] = None
         initial_chain: List[int] = []
-        if require_day_first:
+        if require_day_first and not (idx_ds.is_differential and enforce_matchup_early):
             day_ci = next((i for i, c in enumerate(candidates) if c[0] == "DAY"), None)
             if day_ci is not None:
                 initial_chain = [day_ci]
@@ -4801,7 +4812,11 @@ class SmartNarrowingEngine:
         req_top_k = min(3, safe_depth)
         allow_one_missing_when_short = 1 if (require_day_first and req_top_k < 3) else 0
         min_harvest_depth = req_top_k if enforce_matchup_early else 2
-        req_diff_early_count = min(2, max(1, req_top_k - (1 if require_day_first and req_top_k < 3 else 0)))
+        req_diff_early_count = (
+            req_top_k
+            if (idx_ds.is_differential and enforce_matchup_early)
+            else min(2, max(1, req_top_k - (1 if require_day_first and req_top_k < 3 else 0)))
+        )
 
         beam: List[
             Tuple[List[int], float, List[int], List[Tuple[int, ...]], Optional[List[int]], Optional[List[float]]]
@@ -4810,9 +4825,19 @@ class SmartNarrowingEngine:
 
         start_d = len(initial_chain) + 1
         active_cands: List[int] = list(range(len(candidates)))
+        late_sky_cands: set[int] = (
+            {i for i, ct in enumerate(candidates) if ct[0] not in DIFFERENTIAL_SIGNED_COL_KEYS}
+            if idx_ds.is_differential
+            else set()
+        )
         beam_width = 6 if n_search > 2000 else 10
 
         for _depth in range(start_d, safe_depth + 1):
+            iter_cands: List[int] = (
+                sorted(set(active_cands) | late_sky_cands)
+                if (idx_ds.is_differential and enforce_matchup_early and _depth > req_top_k)
+                else active_cands
+            )
             nxt_all: List[
                 Tuple[
                     float,
@@ -4833,7 +4858,7 @@ class SmartNarrowingEngine:
                 used_cols = {candidates[ci][0] for ci in ch}
                 if "DAY" in used_cols or "Weekday" in used_cols or "Day_Ruler" in used_cols:
                     used_cols |= {"DAY", "Weekday", "Day_Ruler"}
-                for ci in active_cands:
+                for ci in iter_cands:
                     if candidates[ci][0] in used_cols:
                         continue
                     c_ch = ch + [ci]
@@ -4841,11 +4866,17 @@ class SmartNarrowingEngine:
                         early_set = {candidates[idx_c][0] for idx_c in c_ch[:req_top_k]}
                         rem_early_slots = max(0, req_top_k - len(c_ch))
                         if idx_ds.is_differential:
-                            # Require at least 2 team/player differential predictors in steps[:3]
-                            diff_early_cnt = len(early_set & DIFFERENTIAL_TEAM_PLAYER_COLS)
-                            missing_diff = max(0, req_diff_early_count - diff_early_cnt)
-                            if missing_diff > rem_early_slots:
-                                continue
+                            # R2 Rule: Ban all general sky/calendar columns in steps 1..3; require 100% signed
+                            # player/team differential predictors (`DIFFERENTIAL_SIGNED_COL_KEYS` with `sign_range`)
+                            # in steps 1..3 (general sky columns allowed only from step 4+).
+                            if len(c_ch) <= req_top_k:
+                                ck_cand, cm_cand = candidates[ci][0], candidates[ci][1]
+                                if (
+                                    ck_cand in DIFFERENTIAL_EARLY_BANNED_SKY_COLS
+                                    or ck_cand not in DIFFERENTIAL_SIGNED_COL_KEYS
+                                    or cm_cand != "sign_range"
+                                ):
+                                    continue
                         else:
                             has_m = bool(early_set & TEAM_MATCHUP_REQUIRED_COLS)
                             has_a = bool(early_set & ARENA_POLARITY_REQUIRED_COLS)

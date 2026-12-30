@@ -1214,16 +1214,33 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/nba/nightly-board")
     def api_nba_nightly_board(
         target_date: Optional[str] = Query(default=None),
+        dataset_mode: Optional[str] = Query(default=None),
+        timeframe: Optional[str] = Query(default=None),
         fullname_chain_id: Optional[str] = Query(default=None),
         tricode_chain_id: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
-        return build_nightly_signal_board(
+        board = build_nightly_signal_board(
             storage=storage,
             smart_engine=smart_engine,
             target_date=target_date,
             fullname_chain_id=fullname_chain_id,
             tricode_chain_id=tricode_chain_id,
         )
+        eff_m = dataset_mode or timeframe
+        if not eff_m:
+            active_prof = storage.get_profile()
+            eff_m = active_prof.get("dataset_mode") or active_prof.get("id") or DEFAULT_DATASET_MODE
+        op_view = decision_coordinator.build_slate_operational_view_for_date(
+            storage=storage,
+            smart_engine=smart_engine,
+            dataset_mode=eff_m,
+            target_date=board.get("target_date") or target_date,
+        )
+        if op_view is not None:
+            board["kalshi_operational_view"] = op_view
+            if not board.get("target_date"):
+                board["target_date"] = op_view["target_date"]
+        return board
 
     # ---- Tab 5: Direct `FULL_NAME` vs `TRICODE` Statistical Comparison + 2/3-Leg `3/3` Combo Simulator ----
     @app.get("/api/nba/analytics-report")
@@ -1933,7 +1950,19 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                     min_samples=req.min_samples,
                     max_steps=req.max_steps,
                 )
-                decision_coordinator.invalidate(mode_to_profile_id(m))
+                pid_m = mode_to_profile_id(m)
+                decision_coordinator.invalidate(pid_m)
+                pq_m = storage.parquet_path(pid_m)
+                if pq_m.exists():
+                    bundle_m = decision_coordinator._evaluate_full_dataset(
+                        storage=storage,
+                        smart_engine=smart_engine,
+                        mode=m,
+                        profile_id=pid_m,
+                        parquet_path=pq_m,
+                    )
+                    res_m["r1234_calibration"] = bundle_m["hybrid_calibration"]
+                    res_m["tier_u_train_guard"] = bundle_m["tier_u_train_guard"]
                 results_by_mode[m] = res_m
             except Exception as exc:
                 if raw_m != "ALL":

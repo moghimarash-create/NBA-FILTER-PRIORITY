@@ -249,11 +249,15 @@ export const api = {
 
   getNightlyBoard(params?: {
     target_date?: string;
+    dataset_mode?: DatasetMode;
+    timeframe?: GematriaMode;
     fullname_chain_id?: string;
     tricode_chain_id?: string;
   }): Promise<NightlySignalBoardResponse> {
     const qs = new URLSearchParams();
     if (params?.target_date) qs.set('target_date', params.target_date);
+    if (params?.dataset_mode) qs.set('dataset_mode', params.dataset_mode);
+    if (params?.timeframe) qs.set('timeframe', params.timeframe);
     if (params?.fullname_chain_id) qs.set('fullname_chain_id', params.fullname_chain_id);
     if (params?.tricode_chain_id) qs.set('tricode_chain_id', params.tricode_chain_id);
     const qStr = qs.toString();

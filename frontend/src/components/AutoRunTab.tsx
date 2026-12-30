@@ -24,6 +24,11 @@ import {
   NightlySignalBoardResponse,
 } from '../types';
 import { CollapsibleBox } from './CollapsibleBox';
+import {
+  ActionTiersHistoricalScorecard,
+  SlateOperationalFourCards,
+  SyncFreshnessBanner,
+} from './KalshiOperationalCards';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
 interface Props {
@@ -37,6 +42,8 @@ interface Props {
   onSelectTargetGame: (date: string, gameId?: string) => void;
   data: AutoRunResponse | null;
   onCopyToManualFilters: () => void;
+  onSyncSheets?: () => void;
+  isSyncingSheets?: boolean;
 }
 
 type ComboBasketKey = 'FULL_NAME' | 'TRICODE' | 'DUAL_3OF3';
@@ -51,6 +58,8 @@ export const AutoRunTab: React.FC<Props> = ({
   onSelectTargetGame,
   data,
   onCopyToManualFilters,
+  onSyncSheets,
+  isSyncingSheets = false,
 }) => {
   const isEnsemble = Boolean(data?.is_ensemble && data?.ensemble);
   const ensMeta = data?.ensemble ?? null;
@@ -71,6 +80,8 @@ export const AutoRunTab: React.FC<Props> = ({
     try {
       const res = await api.getNightlyBoard({
         target_date: targetDate,
+        dataset_mode: timeframe,
+        timeframe,
         fullname_chain_id: fullnameChainId,
         tricode_chain_id: tricodeChainId,
       });
@@ -80,7 +91,7 @@ export const AutoRunTab: React.FC<Props> = ({
     } finally {
       setLoadingBoard(false);
     }
-  }, [targetDate, fullnameChainId, tricodeChainId]);
+  }, [targetDate, timeframe, fullnameChainId, tricodeChainId]);
 
   useEffect(() => {
     fetchNightlyBoard();
@@ -269,6 +280,28 @@ export const AutoRunTab: React.FC<Props> = ({
         }
         bodyClassName="p-3.5 border-t border-slate-200/80 space-y-3"
       >
+        {/* R1234 + 5 Operational Kalshi Tiers for Selected Night & Active Tab */}
+        {nightlyBoard?.kalshi_operational_view && (
+          <div className="space-y-2.5 pb-2 border-b border-slate-200">
+            <SyncFreshnessBanner
+              datasetMode={timeframe}
+              syncFreshness={nightlyBoard.kalshi_operational_view.sync_freshness}
+              onSyncSheets={onSyncSheets}
+              isSyncingSheets={isSyncingSheets}
+            />
+            <SlateOperationalFourCards
+              baskets={nightlyBoard.kalshi_operational_view.slate_operational_baskets}
+              onSelectGame={(dt, gid) => onSelectTargetGame(dt, gid)}
+            />
+            <ActionTiersHistoricalScorecard
+              datasetMode={timeframe}
+              trainSummary={nightlyBoard.kalshi_operational_view.action_tiers_historical?.train_2022_26}
+              oosSummary={nightlyBoard.kalshi_operational_view.action_tiers_historical?.season_2026_27}
+              tierUGuard={nightlyBoard.kalshi_operational_view.tier_u_train_guard}
+            />
+          </div>
+        )}
+
         {/* Highlighted Suggested Nightly Combo Baskets from Actionable 3/3 Games */}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
