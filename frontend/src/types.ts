@@ -1254,6 +1254,7 @@ export interface NightlyBoardGameRow {
   game_status: number;
   game_status_text: string;
   pregame?: PregameTeamRecord;
+  live_injury?: GameLiveInjuryOverlay;
   full_name: NightlyModeGameEval | null;
   tricode: NightlyModeGameEval | null;
   modes_agree: boolean;
@@ -1301,6 +1302,7 @@ export interface NightlySignalBoardResponse {
   >;
   games: NightlyBoardGameRow[];
   kalshi_operational_view?: KalshiOperationalView;
+  live_injury_monitor?: LiveInjuryMonitorHeader;
   query_ms: number;
 }
 
@@ -1898,6 +1900,113 @@ export interface SyncFreshnessMeta {
   pre_tipoff_reminder_fa?: string;
 }
 
+export type ComboSafetyGateStatus = 'READY' | 'HOLD_GTD' | 'STAR_OUT_ALERT';
+
+export interface LiveInjuryPlayerChip {
+  player_name: string;
+  team_tricode: string;
+  chip_type: 'OUT' | 'GTD' | 'PROBABLE' | 'ACTIVE';
+  raw_status: string;
+  is_star_player: boolean;
+  is_key_player: boolean;
+  is_fresh_since_sheet_sync: boolean;
+  reason: string;
+  source: string;
+}
+
+export interface ComboSafetyGateInfo {
+  gate_status: ComboSafetyGateStatus;
+  badge_fa: string;
+  reason_fa: string;
+  selected_team_tricode: string;
+  opponent_team_tricode: string;
+  action_tier_key: string;
+  lineup_locked: boolean;
+  needs_sheet_resync: boolean;
+  opponent_resync_advisory: boolean;
+  tipoff_et: string;
+  tipoff_pst: string;
+  deadline_utc: string | null;
+  deadline_et: string;
+  deadline_pst: string;
+  minutes_to_deadline: number | null;
+  minutes_to_tipoff: number | null;
+  selected_team_fresh_star_outs: string[];
+  selected_team_key_gtds: string[];
+  opponent_fresh_star_outs: string[];
+  opponent_key_gtds: string[];
+}
+
+export interface GameLiveInjuryOverlay {
+  lineup_locked: boolean;
+  lineup_stage: 'LINEUP_LOCKED' | 'PRE_LOCK_INJURY_REPORT' | string;
+  combo_safety_gate: ComboSafetyGateInfo;
+  away_chips: LiveInjuryPlayerChip[];
+  home_chips: LiveInjuryPlayerChip[];
+  away_starters: string[];
+  home_starters: string[];
+}
+
+export interface LiveInjuryMonitorHeader {
+  ok: boolean;
+  is_cold_cache?: boolean;
+  dataset_mode: DatasetMode;
+  trigger: string;
+  today_et: string;
+  tomorrow_et: string;
+  last_checked_at_utc: string | null;
+  last_checked_at_et: string | null;
+  last_checked_at_pst: string | null;
+  next_auto_check_at_utc: string | null;
+  poll_interval_sec: number;
+  poll_mode: 'FAST_5M_PREGAME' | 'STANDARD_30M' | string;
+  poll_mode_label_fa: string;
+  nearest_pending_game?: {
+    game_id: string;
+    date: string;
+    matchup: string;
+    start_time_utc: string;
+    start_time_et: string;
+    minutes_to_tipoff: number;
+  } | null;
+  last_sheet_synced_at: string | null;
+  sources: {
+    cdn_boxscore?: {
+      source: string;
+      checked_games: number;
+      lineup_locked_games: number;
+      awaiting_35m_unlock_games: number;
+      status: string;
+      error?: string | null;
+    };
+    nba_official_pdf?: {
+      source: string;
+      status: string;
+      pdf_url?: string | null;
+      report_slot_et?: string | null;
+      pages_count?: number;
+      records_count?: number;
+      error?: string | null;
+    };
+    espn_json?: {
+      source: string;
+      status: string;
+      injuries_ok?: boolean;
+      scoreboard_ok?: boolean;
+      teams_with_injuries?: number;
+      error?: string | null;
+    };
+  };
+  summary: {
+    monitored_pending_games: number;
+    ready_count: number;
+    hold_gtd_count: number;
+    star_out_alert_count: number;
+    lineup_locked_count: number;
+  };
+  games?: Array<Record<string, unknown>>;
+}
+
 export interface KalshiOperationalView {
   dataset_mode: DatasetMode;
   decision_engine_mode: DecisionEngineMode;
@@ -1908,6 +2017,7 @@ export interface KalshiOperationalView {
   slate_operational_baskets: SlateOperationalBaskets;
   action_tiers_historical: Record<string, ActionTierWindowSummary>;
   games: GameDecisionCard[];
+  live_injury_monitor?: LiveInjuryMonitorHeader;
 }
 
 export interface GameDecisionCard extends SingleEngineGameVerdict {
@@ -1929,6 +2039,7 @@ export interface GameDecisionCard extends SingleEngineGameVerdict {
   home_score: number | null;
   margin: number | null;
   action_tier?: GameActionTierInfo;
+  live_injury?: GameLiveInjuryOverlay;
   idx_5_form: Idx5FormGameMeta;
   astro_twins: {
     astro_predicted_dir: 'UP' | 'DOWN';
@@ -1969,6 +2080,7 @@ export interface WalkForwardDashboardResponse {
   all_engine_specs: DecisionEngineSpecItem[];
   train_cutoff_date: string;
   sync_freshness?: SyncFreshnessMeta;
+  live_injury_monitor?: LiveInjuryMonitorHeader;
   total_rows?: number;
   settled_rows?: number;
   pending_rows?: number;

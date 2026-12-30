@@ -264,6 +264,32 @@ export const api = {
     return requestJson(`/api/nba/nightly-board${qStr ? `?${qStr}` : ''}`);
   },
 
+  getInjuriesToday(params?: {
+    target_date?: string;
+    dataset_mode?: DatasetMode;
+    timeframe?: GematriaMode;
+    refresh?: boolean;
+  }): Promise<import('./types').LiveInjuryMonitorHeader> {
+    const qs = new URLSearchParams();
+    if (params?.target_date) qs.set('target_date', params.target_date);
+    if (params?.dataset_mode) qs.set('dataset_mode', params.dataset_mode);
+    if (params?.timeframe) qs.set('timeframe', params.timeframe);
+    if (params?.refresh) qs.set('refresh', 'true');
+    const qStr = qs.toString();
+    return requestJson(`/api/injuries/today${qStr ? `?${qStr}` : ''}`);
+  },
+
+  refreshInjuriesNow(payload?: {
+    target_date?: string;
+    dataset_mode?: DatasetMode;
+    timeframe?: GematriaMode;
+  }): Promise<import('./types').LiveInjuryMonitorHeader> {
+    return requestJson('/api/injuries/refresh', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+
   getAnalyticsReport(params?: {
     window?: string;
     fullname_chain_id?: string;

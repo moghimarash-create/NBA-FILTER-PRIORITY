@@ -60,6 +60,7 @@ from .nba_analytics import (
     export_analytics_report_xlsx,
 )
 from .nba_arenas_config import list_all_30_teams_audit
+from .live_injury_monitor import LiveInjuryMonitor
 from .nba_results_updater import NBAResultsUpdater
 from .pregame_form_engine import PregameDecisionCoordinator
 from .safe_json import SafeJSONResponse
@@ -529,6 +530,12 @@ class SignalGatesConfigRequest(BaseModel):
     mismatch_threshold_pct: Optional[float] = None
 
 
+class InjuryRefreshRequest(BaseModel):
+    target_date: Optional[str] = None
+    dataset_mode: Optional[str] = None
+    timeframe: Optional[str] = None
+
+
 def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     storage = StorageManager(data_dir=data_dir)
     engine = DuckDBEngine()
@@ -539,13 +546,20 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         engine=engine,
         smart_engine=smart_engine,
     )
+    injury_monitor = LiveInjuryMonitor(
+        storage=storage,
+        decision_coordinator=decision_coordinator,
+        smart_engine=smart_engine,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await results_updater.start_background_loop()
+        await injury_monitor.start_background_loop()
         try:
             yield
         finally:
+            await injury_monitor.stop_background_loop()
             await results_updater.stop_background_loop()
 
     app = FastAPI(
@@ -563,6 +577,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app.state.smart_engine = smart_engine
     app.state.decision_coordinator = decision_coordinator
     app.state.results_updater = results_updater
+    app.state.injury_monitor = injury_monitor
 
     app.add_middleware(
         CORSMiddleware,
@@ -1166,6 +1181,58 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             "available_modes": list(DECISION_ENGINE_SPECS.values()),
         }
 
+    # ---- Live Pre-Game Lineup & Injury Monitor (`GET /api/injuries/today`, `POST /api/injuries/refresh`) ----
+    @app.get("/api/injuries/today")
+    def api_get_injuries_today(
+        target_date: Optional[str] = Query(default=None),
+        dataset_mode: Optional[str] = Query(default=None),
+        timeframe: Optional[str] = Query(default=None),
+        refresh: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        eff_m = normalize_dataset_mode(dataset_mode or timeframe or DEFAULT_DATASET_MODE)
+        if refresh:
+            injury_monitor.refresh(
+                dataset_mode=eff_m,
+                target_date=target_date,
+                trigger="GET_REFRESH_PARAM",
+                force=True,
+            )
+        elif not os.environ.get("PYTEST_CURRENT_TEST"):
+            injury_monitor.refresh(
+                dataset_mode=eff_m,
+                target_date=target_date,
+                trigger="GET_SMART_TTL",
+                force=False,
+            )
+        view = injury_monitor.build_view(
+            dataset_mode=eff_m,
+            target_date=target_date,
+            allow_network_if_cold=True,
+        )
+        return {k: v for k, v in view.items() if k != "games_by_id"}
+
+    @app.post("/api/injuries/refresh")
+    def api_refresh_injuries(
+        payload: Optional[InjuryRefreshRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        eff_m = normalize_dataset_mode(
+            ((payload.dataset_mode or payload.timeframe) if payload is not None else None)
+            or DEFAULT_DATASET_MODE
+        )
+        t_date = payload.target_date if payload is not None else None
+        injury_monitor.refresh(
+            dataset_mode=eff_m,
+            target_date=t_date,
+            trigger="MANUAL_API",
+            force=True,
+        )
+        view = injury_monitor.build_view(
+            dataset_mode=eff_m,
+            target_date=t_date,
+            allow_network_if_cold=False,
+        )
+        return {k: v for k, v in view.items() if k != "games_by_id"}
+
     # ---- Top Dashboard: 100% Coverage (`NO_TRADE = 0`) 3-Tier Walk-Forward & PENDING Decision Desk ----
     @app.get("/api/nba/walkforward-dashboard")
     def api_nba_walkforward_dashboard(
@@ -1177,7 +1244,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         pending_limit: int = Query(default=80),
     ) -> Dict[str, Any]:
         eff_m = dataset_mode or timeframe
-        return decision_coordinator.build_walkforward_dashboard_payload(
+        dash_payload = decision_coordinator.build_walkforward_dashboard_payload(
             storage=storage,
             smart_engine=smart_engine,
             dataset_mode=eff_m,
@@ -1186,6 +1253,14 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
             pending_date=pending_date,
             pending_limit=pending_limit,
         )
+        if dash_payload.get("has_data"):
+            injury_monitor.enrich_operational_cards_in_place(
+                dash_payload,
+                dataset_mode=dash_payload.get("dataset_mode") or DEFAULT_DATASET_MODE,
+                target_date=dash_payload.get("selected_pending_date"),
+                allow_network_if_cold=True,
+            )
+        return dash_payload
 
     # ---- Analytical Metadata Gate Config (Non-blocking; NO_TRADE = 0 always) ----
     @app.get("/api/gates/config")
@@ -1230,16 +1305,40 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         if not eff_m:
             active_prof = storage.get_profile()
             eff_m = active_prof.get("dataset_mode") or active_prof.get("id") or DEFAULT_DATASET_MODE
+        eff_norm_mode = normalize_dataset_mode(eff_m)
+        resolved_dt = board.get("target_date") or target_date
         op_view = decision_coordinator.build_slate_operational_view_for_date(
             storage=storage,
             smart_engine=smart_engine,
-            dataset_mode=eff_m,
-            target_date=board.get("target_date") or target_date,
+            dataset_mode=eff_norm_mode,
+            target_date=resolved_dt,
         )
         if op_view is not None:
+            mon_hdr = injury_monitor.enrich_operational_cards_in_place(
+                op_view,
+                dataset_mode=eff_norm_mode,
+                target_date=op_view.get("target_date") or resolved_dt,
+                allow_network_if_cold=True,
+            )
             board["kalshi_operational_view"] = op_view
+            board["live_injury_monitor"] = mon_hdr
             if not board.get("target_date"):
                 board["target_date"] = op_view["target_date"]
+            op_by_gid = {
+                str(g.get("game_id")): g.get("live_injury")
+                for g in (op_view.get("games") or [])
+                if g.get("game_id") and g.get("live_injury")
+            }
+            for bg in board.get("games") or []:
+                if isinstance(bg, dict) and bg.get("game_id") in op_by_gid:
+                    bg["live_injury"] = op_by_gid[str(bg["game_id"])]
+        else:
+            mon_view = injury_monitor.build_view(
+                dataset_mode=eff_norm_mode,
+                target_date=resolved_dt,
+                allow_network_if_cold=True,
+            )
+            board["live_injury_monitor"] = {k: v for k, v in mon_view.items() if k != "games_by_id"}
         return board
 
     # ---- Tab 5: Direct `FULL_NAME` vs `TRICODE` Statistical Comparison + 2/3-Leg `3/3` Combo Simulator ----

@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Award,
   Ban,
@@ -8,17 +9,23 @@ import {
   Flame,
   Layers,
   Lock,
+  Radio,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Zap,
 } from 'lucide-react';
 import {
   ActionTierKey,
   ActionTierWindowSummary,
+  ComboSafetyGateInfo,
   DatasetMode,
   GameActionTierInfo,
   GameDecisionCard,
+  GameLiveInjuryOverlay,
+  LiveInjuryMonitorHeader,
+  LiveInjuryPlayerChip,
   SlateOperationalBaskets,
   SyncFreshnessMeta,
   TierUTrainGuardSummary,
@@ -85,6 +92,293 @@ export function renderActionTierBadge(info?: GameActionTierInfo | null) {
     </span>
   );
 }
+
+export function renderComboSafetyGateBadge(
+  gate?: ComboSafetyGateInfo | null,
+  compact = false
+) {
+  if (!gate) return null;
+  const st = gate.gate_status;
+  if (st === 'STAR_OUT_ALERT') {
+    const stars = gate.selected_team_fresh_star_outs.join(', ');
+    return (
+      <div
+        data-testid="combo-safety-gate-star-out"
+        title={gate.reason_fa}
+        className="inline-flex flex-col items-start gap-0.5"
+      >
+        <span className="inline-flex items-center gap-1 rounded-md bg-rose-600 text-white px-2 py-0.5 text-[10px] font-extrabold shadow-2xs whitespace-nowrap">
+          <AlertTriangle className="h-3 w-3 shrink-0" />
+          <span>
+            STAR_OUT_ALERT · غیبت تازه ستاره ({gate.selected_team_tricode}
+            {stars ? `: ${stars}` : ''})
+          </span>
+        </span>
+        {!compact && (
+          <span className="text-[10px] font-extrabold text-rose-800">
+            ⚠️ هشدار: نیاز به بروزرسانی پایپ‌لاین و همگام‌سازی مجدد شیت!
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (st === 'HOLD_GTD') {
+    const gtds = gate.selected_team_key_gtds.join(', ');
+    return (
+      <div
+        data-testid="combo-safety-gate-hold-gtd"
+        title={gate.reason_fa}
+        className="inline-flex flex-col items-start gap-0.5"
+      >
+        <span className="inline-flex items-center gap-1 rounded-md bg-amber-300/95 border border-amber-500 text-slate-950 px-2 py-0.5 text-[10px] font-extrabold whitespace-nowrap">
+          <Clock className="h-3 w-3 text-amber-900 shrink-0" />
+          <span>
+            HOLD_GTD ({gate.selected_team_tricode}
+            {gtds ? `: ${gtds}` : ''})
+          </span>
+        </span>
+        <span
+          dir="ltr"
+          className="text-[10px] font-mono font-extrabold text-amber-950 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.2"
+        >
+          30m Deadline: {gate.deadline_et} / {gate.deadline_pst}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="combo-safety-gate-ready"
+      title={gate.reason_fa}
+      className="inline-flex flex-col items-start gap-0.5"
+    >
+      <span
+        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-extrabold whitespace-nowrap ${
+          gate.lineup_locked
+            ? 'bg-emerald-600 text-white shadow-2xs'
+            : 'bg-emerald-100 border border-emerald-400 text-emerald-950'
+        }`}
+      >
+        <ShieldCheck className="h-3 w-3 shrink-0" />
+        <span>
+          {gate.lineup_locked
+            ? `READY ✓ · LINEUP_LOCKED (${gate.selected_team_tricode})`
+            : `READY · گزارش تمیز (${gate.selected_team_tricode})`}
+        </span>
+      </span>
+      {!compact && !gate.lineup_locked && (
+        <span dir="ltr" className="text-[10px] font-mono text-slate-500">
+          Lock: {gate.deadline_et} / {gate.deadline_pst}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function renderSinglePlayerChip(chip: LiveInjuryPlayerChip, idx: number) {
+  const ct = chip.chip_type;
+  let cls = 'bg-slate-100 border-slate-300 text-slate-700';
+  let tag: string = ct;
+  if (ct === 'OUT') {
+    cls = chip.is_fresh_since_sheet_sync
+      ? 'bg-rose-600 border-rose-700 text-white'
+      : 'bg-rose-50 border-rose-300 text-rose-900';
+    tag = chip.is_fresh_since_sheet_sync ? 'OUT⚡' : 'OUT';
+  } else if (ct === 'GTD') {
+    cls = 'bg-amber-100 border-amber-400 text-amber-950';
+    tag = 'GTD';
+  } else if (ct === 'PROBABLE') {
+    cls = 'bg-sky-50 border-sky-300 text-sky-900';
+    tag = 'PROB';
+  } else if (ct === 'ACTIVE') {
+    cls = 'bg-emerald-50 border-emerald-300 text-emerald-900';
+    tag = 'ACTIVE';
+  }
+
+  return (
+    <span
+      key={`${chip.team_tricode}-${chip.player_name}-${idx}`}
+      dir="ltr"
+      title={`${chip.team_tricode} · ${chip.player_name} (${chip.raw_status}) — ${chip.reason} [${chip.source}]`}
+      className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.2 font-mono text-[10px] font-bold whitespace-nowrap ${cls}`}
+    >
+      <span className="opacity-80">{chip.team_tricode}:</span>
+      <span>{chip.is_star_player ? `★${chip.player_name}` : chip.player_name}</span>
+      <span className="font-extrabold">({tag})</span>
+    </span>
+  );
+}
+
+export function renderGamePlayerStatusChips(
+  liveInjury?: GameLiveInjuryOverlay | null,
+  maxPerSide = 3
+) {
+  if (!liveInjury) return null;
+  const awayChips = (liveInjury.away_chips || []).slice(0, maxPerSide);
+  const homeChips = (liveInjury.home_chips || []).slice(0, maxPerSide);
+  const combined = [...awayChips, ...homeChips];
+  if (combined.length === 0) return null;
+
+  return (
+    <div
+      data-testid="game-live-player-chips"
+      className="flex flex-wrap items-center gap-1 mt-1"
+    >
+      {combined.map((ch, idx) => renderSinglePlayerChip(ch, idx))}
+    </div>
+  );
+}
+
+interface LiveMonitorBarProps {
+  monitor?: LiveInjuryMonitorHeader | null;
+  isRefreshing?: boolean;
+  onManualRefresh?: () => void;
+  onAutoCountdownElapsed?: () => void;
+}
+
+export const LiveInjuryMonitorStatusBar: React.FC<LiveMonitorBarProps> = ({
+  monitor,
+  isRefreshing = false,
+  onManualRefresh,
+  onAutoCountdownElapsed,
+}) => {
+  const [remainingSec, setRemainingSec] = useState<number | null>(null);
+
+  useEffect(() => {
+    const nextIso = monitor?.next_auto_check_at_utc;
+    if (!nextIso) {
+      setRemainingSec(null);
+      return;
+    }
+    const targetMs = new Date(nextIso).getTime();
+    if (Number.isNaN(targetMs)) {
+      setRemainingSec(null);
+      return;
+    }
+
+    let fired = false;
+    const tick = () => {
+      const diffSec = Math.max(0, Math.round((targetMs - Date.now()) / 1000));
+      setRemainingSec(diffSec);
+      if (diffSec === 0 && !fired) {
+        fired = true;
+        onAutoCountdownElapsed?.();
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [monitor?.next_auto_check_at_utc, onAutoCountdownElapsed]);
+
+  const formatCountdown = (sec: number | null): string => {
+    if (sec === null) return '—:—';
+    const mm = Math.floor(sec / 60);
+    const ss = sec % 60;
+    return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+  };
+
+  const isFast5m = monitor?.poll_mode === 'FAST_5M_PREGAME';
+  const pdfMeta = monitor?.sources?.nba_official_pdf;
+  const cdnMeta = monitor?.sources?.cdn_boxscore;
+  const espnMeta = monitor?.sources?.espn_json;
+  const sum = monitor?.summary;
+
+  return (
+    <div
+      data-testid="live-injury-monitor-status-bar"
+      className="rounded-xl border-2 border-indigo-300/90 bg-gradient-to-l from-slate-950 via-slate-900 to-indigo-950 text-slate-100 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shadow-2xs"
+    >
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-extrabold ${
+            isFast5m
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-indigo-500/30 border border-indigo-400/60 text-indigo-200'
+          }`}
+        >
+          <Radio className={`h-3.5 w-3.5 ${isFast5m ? 'animate-pulse' : ''}`} />
+          <span>
+            {isFast5m
+              ? 'پایشگر زنده ۵ دقیقه‌ای فعال (<150m تا شروع)'
+              : 'پایشگر خودکار ۳۰ دقیقه‌ای مصدومان و ترکیب NBA'}
+          </span>
+        </span>
+
+        <span
+          dir="ltr"
+          className="inline-flex items-center gap-1 rounded bg-slate-800 border border-slate-700 px-2 py-0.5 font-mono text-[11px] text-amber-300 font-bold"
+        >
+          <Clock className="h-3 w-3 text-amber-400" />
+          <span>
+            Last Poll:{' '}
+            {monitor?.last_checked_at_et
+              ? `${monitor.last_checked_at_et.slice(11)} / ${(monitor.last_checked_at_pst || '').slice(11)}`
+              : 'در انتظار اولین استعلام'}
+          </span>
+        </span>
+
+        <span
+          dir="ltr"
+          data-testid="injury-monitor-countdown"
+          className="inline-flex items-center gap-1 rounded bg-indigo-950 border border-indigo-500/60 px-2 py-0.5 font-mono text-[11px] text-cyan-300 font-extrabold"
+        >
+          <Activity className="h-3 w-3 text-cyan-400" />
+          <span>Next Auto: {formatCountdown(remainingSec)}</span>
+        </span>
+
+        {sum && sum.monitored_pending_games > 0 && (
+          <div className="inline-flex flex-wrap items-center gap-1 text-[10px] font-mono font-extrabold">
+            <span className="rounded bg-emerald-600/90 text-white px-1.5 py-0.5">
+              READY: {sum.ready_count}
+            </span>
+            <span className="rounded bg-amber-400 text-slate-950 px-1.5 py-0.5">
+              HOLD_GTD: {sum.hold_gtd_count}
+            </span>
+            {sum.star_out_alert_count > 0 && (
+              <span className="rounded bg-rose-600 text-white px-1.5 py-0.5">
+                STAR_OUT: {sum.star_out_alert_count}
+              </span>
+            )}
+            <span className="rounded bg-slate-800 border border-slate-600 text-slate-200 px-1.5 py-0.5">
+              LOCKED(35m): {sum.lineup_locked_count}/{sum.monitored_pending_games}
+            </span>
+          </div>
+        )}
+
+        {pdfMeta && (
+          <span
+            dir="ltr"
+            className="rounded bg-slate-800/90 border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+            title={pdfMeta.pdf_url || 'NBA Official Referee Injury PDF'}
+          >
+            PDF: {pdfMeta.status === 'OK' ? pdfMeta.report_slot_et || 'OK' : 'Fallback'} · CDN:{' '}
+            {cdnMeta?.lineup_locked_games ?? 0} Locked · ESPN:{' '}
+            {espnMeta?.status === 'OK' ? 'OK' : 'Fallback'}
+          </span>
+        )}
+      </div>
+
+      {onManualRefresh && (
+        <button
+          type="button"
+          data-testid="btn-manual-injury-refresh"
+          onClick={onManualRefresh}
+          disabled={isRefreshing}
+          className="h-7 px-3 rounded-lg bg-gradient-to-r from-amber-400 to-orange-400 hover:from-amber-300 hover:to-orange-300 text-slate-950 text-[11px] font-extrabold inline-flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3 w-3 ${isRefreshing ? 'animate-spin' : ''}`} />
+          <span>
+            {isRefreshing
+              ? 'در حال استعلام ۳ منبع زنده...'
+              : 'استعلام فوری مصدومان و لیست ۳۰ دقیقه‌ای NBA'}
+          </span>
+        </button>
+      )}
+    </div>
+  );
+};
 
 interface FreshnessBannerProps {
   datasetMode: DatasetMode;
@@ -186,24 +480,32 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
               در این شب هیچ مسابقه هم‌جهت Core یا Plus یافت نشد.
             </div>
           ) : (
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               {combo_basket.core_games.map((g) => (
                 <div
                   key={g.game_id}
                   onClick={() => onSelectGame?.(g.date, g.game_id)}
-                  className="rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50/60 px-2 py-1 flex items-center justify-between gap-1.5 text-[11px] cursor-pointer transition"
+                  className="rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50/60 px-2 py-1.5 space-y-1 text-[11px] cursor-pointer transition"
                 >
-                  <div className="flex items-center gap-1">
-                    <span className="rounded bg-emerald-600 text-white font-mono text-[9px] font-extrabold px-1">
-                      CORE ★
-                    </span>
-                    <span dir="ltr" className="font-mono font-extrabold text-slate-900">
-                      {g.matchup}
-                    </span>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1">
+                      <span className="rounded bg-emerald-600 text-white font-mono text-[9px] font-extrabold px-1">
+                        CORE ★
+                      </span>
+                      <span dir="ltr" className="font-mono font-extrabold text-slate-900">
+                        {g.matchup}
+                      </span>
+                    </div>
+                    <div dir="ltr" className="font-mono font-extrabold text-emerald-900">
+                      {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} · Fair {g.fair_cents}¢
+                    </div>
                   </div>
-                  <div dir="ltr" className="font-mono font-extrabold text-emerald-900">
-                    {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} · Fair {g.fair_cents}¢
-                  </div>
+                  {g.live_injury && (
+                    <div className="pt-0.5 border-t border-emerald-100">
+                      {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
+                      {renderGamePlayerStatusChips(g.live_injury, 2)}
+                    </div>
+                  )}
                 </div>
               ))}
               {combo_basket.plus_games.map((g) => {
@@ -212,19 +514,27 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
                   <div
                     key={g.game_id}
                     onClick={() => onSelectGame?.(g.date, g.game_id)}
-                    className="rounded-lg border border-sky-200 bg-white hover:bg-sky-50/60 px-2 py-1 flex items-center justify-between gap-1.5 text-[11px] cursor-pointer transition"
+                    className="rounded-lg border border-sky-200 bg-white hover:bg-sky-50/60 px-2 py-1.5 space-y-1 text-[11px] cursor-pointer transition"
                   >
-                    <div className="flex items-center gap-1">
-                      <span className="rounded bg-sky-100 border border-sky-300 text-sky-950 font-mono text-[9px] font-extrabold px-1">
-                        PLUS
-                      </span>
-                      <span dir="ltr" className="font-mono font-bold text-slate-800">
-                        {g.matchup}
-                      </span>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1">
+                        <span className="rounded bg-sky-100 border border-sky-300 text-sky-950 font-mono text-[9px] font-extrabold px-1">
+                          PLUS
+                        </span>
+                        <span dir="ltr" className="font-mono font-bold text-slate-800">
+                          {g.matchup}
+                        </span>
+                      </div>
+                      <div dir="ltr" className="font-mono text-[10px] font-extrabold text-sky-950">
+                        {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} · Fair {g.fair_cents}¢ (≤{maxEntry}¢)
+                      </div>
                     </div>
-                    <div dir="ltr" className="font-mono text-[10px] font-extrabold text-sky-950">
-                      {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} · Fair {g.fair_cents}¢ (≤{maxEntry}¢)
-                    </div>
+                    {g.live_injury && (
+                      <div className="pt-0.5 border-t border-sky-100">
+                        {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
+                        {renderGamePlayerStatusChips(g.live_injury, 2)}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -280,24 +590,32 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
               امشب مسابقه غول فرم واگرا (TIER_H) وجود ندارد.
             </div>
           ) : (
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               {tier_h_basket.games.map((g) => (
                 <div
                   key={g.game_id}
                   onClick={() => onSelectGame?.(g.date, g.game_id)}
-                  className="rounded-lg border border-violet-200 bg-white hover:bg-violet-50/60 px-2 py-1 flex items-center justify-between gap-1.5 text-[11px] cursor-pointer transition"
+                  className="rounded-lg border border-violet-200 bg-white hover:bg-violet-50/60 px-2 py-1.5 space-y-1 text-[11px] cursor-pointer transition"
                 >
-                  <span dir="ltr" className="font-mono font-extrabold text-slate-900">
-                    {g.matchup}
-                  </span>
-                  <div className="flex items-center gap-1 font-mono text-[10px]" dir="ltr">
-                    <span className="font-extrabold text-violet-900">
-                      {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} ({g.fair_cents}¢)
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span dir="ltr" className="font-mono font-extrabold text-slate-900">
+                      {g.matchup}
                     </span>
-                    <span className="rounded bg-rose-100 border border-rose-300 text-rose-900 px-1 font-sans font-extrabold">
-                      معکوس ممنوع
-                    </span>
+                    <div className="flex items-center gap-1 font-mono text-[10px]" dir="ltr">
+                      <span className="font-extrabold text-violet-900">
+                        {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} ({g.fair_cents}¢)
+                      </span>
+                      <span className="rounded bg-rose-100 border border-rose-300 text-rose-900 px-1 font-sans font-extrabold">
+                        معکوس ممنوع
+                      </span>
+                    </div>
                   </div>
+                  {g.live_injury && (
+                    <div className="pt-0.5 border-t border-violet-100">
+                      {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
+                      {renderGamePlayerStatusChips(g.live_injury, 2)}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -346,14 +664,14 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
                 : 'سیگنال معکوس در این حالت توسط گارد ۴ فصل Train صادر نمی‌شود.'}
             </div>
           ) : (
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               {tier_u_basket.games.map((g: GameDecisionCard) => {
                 const at = g.action_tier;
                 return (
                   <div
                     key={g.game_id}
                     onClick={() => onSelectGame?.(g.date, g.game_id)}
-                    className="rounded-lg border border-amber-300 bg-white hover:bg-amber-50/70 px-2 py-1.5 space-y-0.5 text-[11px] cursor-pointer transition"
+                    className="rounded-lg border border-amber-300 bg-white hover:bg-amber-50/70 px-2 py-1.5 space-y-1 text-[11px] cursor-pointer transition"
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span dir="ltr" className="font-mono font-extrabold text-slate-900">
@@ -372,6 +690,12 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
                         Max Buy ≤ {at?.max_buy_cents}¢
                       </span>
                     </div>
+                    {g.live_injury && (
+                      <div className="pt-0.5 border-t border-amber-100">
+                        {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
+                        {renderGamePlayerStatusChips(g.live_injury, 2)}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -407,19 +731,27 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
               امشب هیچ مسابقه‌ای در منطقه مرده TIER_X نیست.
             </div>
           ) : (
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               {tier_x_basket.games.map((g) => (
                 <div
                   key={g.game_id}
                   onClick={() => onSelectGame?.(g.date, g.game_id)}
-                  className="rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-2 py-1 flex items-center justify-between gap-1.5 text-[11px] cursor-pointer transition"
+                  className="rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-2 py-1.5 space-y-1 text-[11px] cursor-pointer transition"
                 >
-                  <span dir="ltr" className="font-mono font-bold text-slate-800">
-                    {g.matchup}
-                  </span>
-                  <span className="text-[10px] text-slate-500 font-semibold truncate max-w-[155px]">
-                    Skip · مدل: {g.predicted_team_tricode} ({g.tier_short_fa})
-                  </span>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span dir="ltr" className="font-mono font-bold text-slate-800">
+                      {g.matchup}
+                    </span>
+                    <span className="text-[10px] text-slate-500 font-semibold truncate max-w-[155px]">
+                      Skip · مدل: {g.predicted_team_tricode} ({g.tier_short_fa})
+                    </span>
+                  </div>
+                  {g.live_injury && (
+                    <div className="pt-0.5 border-t border-slate-100">
+                      {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
+                      {renderGamePlayerStatusChips(g.live_injury, 2)}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

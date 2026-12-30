@@ -10,4 +10,5 @@ requests>=2.32.0
 pyswisseph>=2.10.3.2
 pytz>=2024.1
 curl_cffi>=0.7.0
+pypdf>=4.2.0
 pytest>=8.2.0

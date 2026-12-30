@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   Activity,
   Award,
@@ -14,6 +14,7 @@ import {
   Sparkles,
   TrendingUp,
 } from 'lucide-react';
+import { api } from '../api';
 import {
   DATASET_MODE_META,
   DatasetMode,
@@ -25,9 +26,12 @@ import {
 import { CollapsibleBox } from './CollapsibleBox';
 import {
   ActionTiersHistoricalScorecard,
+  LiveInjuryMonitorStatusBar,
   SlateOperationalFourCards,
   SyncFreshnessBanner,
   renderActionTierBadge,
+  renderComboSafetyGateBadge,
+  renderGamePlayerStatusChips,
 } from './KalshiOperationalCards';
 
 interface Props {
@@ -110,6 +114,26 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
   onSyncSheets,
   isSyncingSheets = false,
 }) => {
+  const [isRefreshingInjuries, setIsRefreshingInjuries] = useState(false);
+
+  const handleManualInjuryRefresh = useCallback(async () => {
+    setIsRefreshingInjuries(true);
+    try {
+      await api.refreshInjuriesNow({
+        dataset_mode: datasetMode,
+        target_date:
+          dashboard?.selected_pending_date && dashboard.selected_pending_date !== 'ALL'
+            ? dashboard.selected_pending_date
+            : undefined,
+      });
+      onRefresh();
+    } catch {
+      onRefresh();
+    } finally {
+      setIsRefreshingInjuries(false);
+    }
+  }, [datasetMode, dashboard?.selected_pending_date, onRefresh]);
+
   const modeMeta = DATASET_MODE_META[datasetMode];
   const windows: WalkForwardWindowSummary[] = dashboard?.windows || [];
   const oosWin = windows.find((w) => w.window_key === 'season_2026_27');
@@ -478,7 +502,14 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
           }
           bodyClassName="p-3.5 border-t border-slate-200/80 space-y-3"
         >
-          {/* Data & Injury Freshness Indicator + Sync Button */}
+          {/* Live 5-Min Pre-Game Lineup & Injury Monitor Bar + Data Freshness Indicator */}
+          <LiveInjuryMonitorStatusBar
+            monitor={dashboard.live_injury_monitor}
+            isRefreshing={isRefreshingInjuries}
+            onManualRefresh={handleManualInjuryRefresh}
+            onAutoCountdownElapsed={onRefresh}
+          />
+
           <SyncFreshnessBanner
             datasetMode={datasetMode}
             syncFreshness={dashboard.sync_freshness}
@@ -546,11 +577,11 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
               <table className="w-full text-xs border-collapse">
                 <thead>
                   <tr className="bg-slate-100 text-slate-800 text-[11px] border-b border-slate-200">
-                    <th className="py-2 px-2.5 text-right font-extrabold">زمان شروع و مسابقه</th>
+                    <th className="py-2 px-2.5 text-right font-extrabold">زمان شروع، مسابقه و مصدومان زنده</th>
                     <th className="py-2 px-2.5 text-center font-extrabold">جهت قطعی مدل</th>
                     <th className="py-2 px-2.5 text-center font-extrabold">سطح اطمینان</th>
                     <th className="py-2 px-2.5 text-center font-extrabold">
-                      تایر عملیاتی Kalshi (Action_Tier)
+                      تایر عملیاتی Kalshi و گیت ایمنی کمبو
                     </th>
                     <th className="py-2 px-2.5 text-center font-extrabold">
                       Fair Prob% و قیمت منصفانه (¢)
@@ -594,6 +625,7 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
                             <span>·</span>
                             <span>{g.arena_name}</span>
                           </div>
+                          {renderGamePlayerStatusChips(g.live_injury, 3)}
                         </td>
 
                         <td className="py-2.5 px-2.5 text-center">
@@ -618,8 +650,10 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
                         </td>
 
                         <td className="py-2.5 px-2.5 text-center">
-                          <div className="flex flex-col items-center gap-0.5">
+                          <div className="flex flex-col items-center gap-1">
                             {renderActionTierBadge(at)}
+                            {g.live_injury?.combo_safety_gate &&
+                              renderComboSafetyGateBadge(g.live_injury.combo_safety_gate)}
                             {at?.action_tier_key === 'TIER_U' && (
                               <span
                                 dir="ltr"

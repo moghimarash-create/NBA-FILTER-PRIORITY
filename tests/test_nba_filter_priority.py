@@ -2298,3 +2298,511 @@ def test_r1234_calibration_r2_early_sky_ban_action_tiers_and_tier_u_guard(tmp_pa
         )
 
 
+def _make_minimal_nba_injury_pdf_bytes(text_stream: str) -> bytes:
+    """Build a valid pure-ASCII PDF-1.4 document parseable by `pypdf.PdfReader` with zero external tools."""
+    def _esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    words = [w for w in text_stream.split() if w]
+    content = (
+        "BT\n/F1 10 Tf\n50 750 Td\n12 TL\n"
+        + "\n".join(f"({_esc(w)}) Tj T*" for w in words)
+        + "\nET\n"
+    )
+    cb = content.encode("latin-1")
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(cb)} >>\nstream\n".encode("latin-1") + cb + b"endstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: List[int] = []
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("latin-1"))
+    for off in offsets:
+        out.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
+    out.extend(
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1")
+    )
+    return bytes(out)
+
+
+def test_live_injury_monitor_waterfall_safety_gate_scheduler_and_zero_backtest_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verify:
+      1. 3-Source Waterfall Cascade (`cdn.nba.com` boxscore -> `ak-static.cms.nba.com` PDF via `pypdf` -> ESPN JSON)
+         with mocked HTTP (zero live network calls) and 5-second timeout enforcement.
+      2. Adaptive scheduler cadence: `300s` (`FAST_5M_PREGAME`) when nearest `PENDING` tip-off `< 150` min,
+         and `1800s` (`STANDARD_30M`) otherwise.
+      3. 3-State Kalshi Combo Safety Gate (`READY`, `HOLD_GTD` with ET/PST 30-min legal deadline, `STAR_OUT_ALERT`
+         relative to `Last Sync Timestamp` + dynamic transition to `READY` after sheet resync).
+      4. Safe PDF 404 fallback (`FALLBACK_UNPUBLISHED`) seamlessly degrading to ESPN JSON.
+      5. 100% Zero Mutation of historical backtest (`windows`, `NO_TRADE == 0`, `R1234`, `Action_Tier`, `Model_Prob_UP`).
+    """
+    from typing import Mapping
+
+    from backend.asset_config import DATASET_MODES, DATASET_MODE_SPECS
+    from backend.ingestion import rows_to_parquet
+    from backend.live_injury_monitor import HTTP_TIMEOUT_SEC, LiveInjuryMonitor
+    from backend.nba_astro_builder import NBAScheduledGameInput, build_94col_dataset_for_games
+    from backend.schema import COLUMNS_94
+
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+
+    team_pairs = [
+        ("DET", "NOP"),
+        ("TOR", "WAS"),
+        ("CHI", "BOS"),
+        ("GSW", "HOU"),
+        ("PHX", "PHI"),
+        ("UTA", "NYK"),
+    ]
+    games_all: List[NBAScheduledGameInput] = []
+    gid_seq = 1
+    for s_idx, (yr, mo) in enumerate(((2022, 11), (2023, 11), (2024, 11), (2025, 11))):
+        for k in range(10):
+            h_tri, a_tri = team_pairs[(s_idx + k) % len(team_pairs)]
+            g_dt = dt.date(yr, mo, 2) + dt.timedelta(days=k * 4)
+            h_win = ((s_idx + k) % 2 == 0)
+            games_all.append(
+                NBAScheduledGameInput(
+                    game_id=f"0022{s_idx + 2}00{gid_seq:03d}",
+                    home_tricode=h_tri,
+                    away_tricode=a_tri,
+                    start_time_utc=dt.datetime(g_dt.year, g_dt.month, g_dt.day, 23, 30, tzinfo=dt.timezone.utc),
+                    game_date_et=g_dt,
+                    game_status=3,
+                    game_status_text="Final",
+                    home_score=116 if h_win else 102,
+                    away_score=104 if h_win else 114,
+                )
+            )
+            gid_seq += 1
+
+    # 8 Blind OOS settled games in 2026-27
+    for k in range(8):
+        h_tri, a_tri = team_pairs[k % len(team_pairs)]
+        g_dt = dt.date(2026, 11, 5) + dt.timedelta(days=k * 5)
+        h_win = (k % 3 != 0)
+        games_all.append(
+            NBAScheduledGameInput(
+                game_id=f"0022600{300 + k:03d}",
+                home_tricode=h_tri,
+                away_tricode=a_tri,
+                start_time_utc=dt.datetime(g_dt.year, g_dt.month, g_dt.day, 23, 30, tzinfo=dt.timezone.utc),
+                game_date_et=g_dt,
+                game_status=3,
+                game_status_text="Final",
+                home_score=118 if h_win else 103,
+                away_score=105 if h_win else 115,
+            )
+        )
+
+    # 4 PENDING games tonight (`2026-12-30`):
+    #   0022600471: NOP @ DET at 19:00 ET (00:00 UTC Dec 31) -> legal 30m deadline 18:30 ET / 15:30 PST
+    #   0022600472: WAS @ TOR at 19:30 ET (00:30 UTC Dec 31) -> legal 30m deadline 19:00 ET / 16:00 PST
+    #   0022600473: BOS @ CHI at 20:00 ET (01:00 UTC Dec 31) -> LINEUP_LOCKED via Source 1 boxscore JSON
+    #   0022600476: HOU @ GSW at 22:00 ET (03:00 UTC Dec 31) -> STAR_OUT_ALERT (fresh star Out > last_synced_at)
+    pending_tonight = [
+        ("0022600471", "DET", "NOP", dt.datetime(2026, 12, 31, 0, 0, tzinfo=dt.timezone.utc), "7:00 pm ET"),
+        ("0022600472", "TOR", "WAS", dt.datetime(2026, 12, 31, 0, 30, tzinfo=dt.timezone.utc), "7:30 pm ET"),
+        ("0022600473", "CHI", "BOS", dt.datetime(2026, 12, 31, 1, 0, tzinfo=dt.timezone.utc), "8:00 pm ET"),
+        ("0022600476", "GSW", "HOU", dt.datetime(2026, 12, 31, 3, 0, tzinfo=dt.timezone.utc), "10:00 pm ET"),
+    ]
+    for gid, h_tri, a_tri, tip_utc, st_txt in pending_tonight:
+        games_all.append(
+            NBAScheduledGameInput(
+                game_id=gid,
+                home_tricode=h_tri,
+                away_tricode=a_tri,
+                start_time_utc=tip_utc,
+                game_date_et=dt.date(2026, 12, 30),
+                game_status=1,
+                game_status_text=st_txt,
+                home_score=None,
+                away_score=None,
+            )
+        )
+
+    base_rows, base_meta = build_94col_dataset_for_games(games_all, mode="FULL_NAME")
+    col_idx = {c.col_key: c.index - 1 for c in COLUMNS_94}
+
+    app = create_app(data_dir=tmp_path)
+    storage: StorageManager = app.state.storage
+    for m_idx, mode in enumerate(DATASET_MODES):
+        spec = DATASET_MODE_SPECS[mode]
+        m_rows = [list(r) for r in base_rows]
+        if spec["is_differential"]:
+            for r_i in range(1, len(m_rows)):
+                sgn = 1.0 if (r_i % 2 == 0) else -1.0
+                m_rows[r_i][col_idx["Net_Polarity"]] = f"{sgn * (4.0 + m_idx):.2f}"
+                m_rows[r_i][col_idx["Channel_D_Score"]] = f"{sgn * 3.0:.2f}"
+                m_rows[r_i][col_idx["Channel_B_Score"]] = f"{sgn * 5.0:.2f}"
+                m_rows[r_i][col_idx["Channel_C_Score"]] = f"{sgn * 3.5:.2f}"
+        rows_to_parquet(
+            m_rows,
+            storage.parquet_path(spec["profile_id"]),
+            source_label=f"inj-test:{mode}",
+            game_meta_list=base_meta,
+            dataset_mode=mode,
+        )
+
+    def _set_test_last_synced_at(ts_iso: str) -> None:
+        cfg_cur = storage.load_sheets_config()
+        cfg_cur["last_synced_at"] = ts_iso
+        cfg_cur["last_sync_source"] = "SYNCED_TEST"
+        cfg_cur["per_mode_sync"] = {
+            "PLAYER_J1": {"last_synced_at": ts_iso, "source": "SYNCED_TEST"}
+        }
+        storage._write_json_atomic(storage.sheets_config_file, cfg_cur)
+
+    # Set initial Google Sheets `last_synced_at` to 19:00 UTC (14:00 ET)
+    _set_test_last_synced_at("2026-12-30T19:00:00+00:00")
+
+    with TestClient(app) as client:
+        # Snapshot baseline Walk-Forward backtest & PENDING probabilities BEFORE any live injury monitor refresh
+        dash_baseline = client.get(
+            "/api/nba/walkforward-dashboard?dataset_mode=PLAYER_J1&decision_engine_mode=HYBRID_ASTRO_FORM"
+        ).json()
+        assert dash_baseline["ok"] is True
+        assert dash_baseline["no_trade_count"] == 0
+        baseline_probs = {
+            g["game_id"]: (
+                g["model_prob_up_pct"],
+                g["fair_cents"],
+                g["tier_key"],
+                g["action_tier"]["action_tier_key"],
+            )
+            for g in dash_baseline["pending_games"]
+        }
+        assert len(baseline_probs) == 4
+
+        # 1. Verify Adaptive Scheduler Cadence (`< 150 min` -> `300s` vs `>= 150 min` -> `1800s`)
+        monitor: LiveInjuryMonitor = app.state.injury_monitor
+        p_fast, m_fast, min_fast, _ = monitor.compute_adaptive_poll_interval(
+            now_utc=dt.datetime(2026, 12, 30, 22, 35, tzinfo=dt.timezone.utc)  # 85 min before 00:00 UTC
+        )
+        assert p_fast == 300
+        assert m_fast == "FAST_5M_PREGAME"
+        assert min_fast == 85.0
+
+        p_std, m_std, min_std, _ = monitor.compute_adaptive_poll_interval(
+            now_utc=dt.datetime(2026, 12, 30, 18, 0, tzinfo=dt.timezone.utc)  # 360 min before 00:00 UTC
+        )
+        assert p_std == 1800
+        assert m_std == "STANDARD_30M"
+        assert min_std == 360.0
+
+        # 2. Configure Mocked 3-Source Waterfall HTTP Fetcher (strictly verifying 5.0s timeout parameter)
+        pdf_2230_bytes = _make_minimal_nba_injury_pdf_bytes(
+            """
+            Injury Report: 12/30/26 05:30 PM Page 1 of 1
+            Game Date Game Time Matchup Team Player Name Current Status Reason
+            12/30/2026 07:00 (ET) NOP@DET Detroit Pistons Duren, Jalen Questionable Injury/Illness - Right Hamstring; Injury Management
+            New Orleans Pelicans Williamson, Zion Questionable Injury/Illness - Left Hamstring; Strain
+            07:30 (ET) WAS@TOR Toronto Raptors Quickley, Immanuel Questionable Injury/Illness - Right Finger; Sprain
+            Washington Wizards Coulibaly, Bilal Questionable Injury/Illness - Right Ankle; Soreness
+            08:00 (ET) BOS@CHI Boston Celtics Tatum, Jayson Available
+            Chicago Bulls White, Coby Available
+            10:00 (ET) HOU@GSW Houston Rockets Sengun, Alperen Out Injury/Illness - Left Calf; Tightness
+            Golden State Warriors Curry, Stephen Out Injury/Illness - Bilateral Knee; Management
+            """
+        )
+
+        boxscore_473_payload = {
+            "game": {
+                "gameId": "0022600473",
+                "gameStatus": 1,
+                "awayTeam": {
+                    "teamTricode": "BOS",
+                    "players": [
+                        {"name": "Jayson Tatum", "status": "ACTIVE", "starter": "1", "position": "SF"},
+                        {"name": "Jaylen Brown", "status": "ACTIVE", "starter": "1", "position": "SG"},
+                        {"name": "Derrick White", "status": "ACTIVE", "starter": "1", "position": "PG"},
+                        {"name": "Jrue Holiday", "status": "ACTIVE", "starter": "1", "position": "G"},
+                        {"name": "Al Horford", "status": "ACTIVE", "starter": "1", "position": "C"},
+                    ],
+                },
+                "homeTeam": {
+                    "teamTricode": "CHI",
+                    "players": [
+                        {"name": "Coby White", "status": "ACTIVE", "starter": "1", "position": "PG"},
+                        {"name": "Josh Giddey", "status": "ACTIVE", "starter": "1", "position": "SG"},
+                        {"name": "Zach LaVine", "status": "ACTIVE", "starter": "1", "position": "SF"},
+                        {"name": "Patrick Williams", "status": "ACTIVE", "starter": "1", "position": "PF"},
+                        {"name": "Nikola Vucevic", "status": "ACTIVE", "starter": "1", "position": "C"},
+                    ],
+                },
+            }
+        }
+
+        espn_injuries_payload = {
+            "injuries": [
+                {
+                    "displayName": "Toronto Raptors",
+                    "injuries": [
+                        {
+                            "status": "Day-To-Day",
+                            "date": "2026-12-30T21:45Z",
+                            "athlete": {"displayName": "Immanuel Quickley", "team": {"abbreviation": "TOR"}},
+                            "shortComment": "Quickley (finger) is questionable for Wednesday's game against Washington.",
+                            "details": {"type": "Finger", "returnDate": "2026-12-30"},
+                        }
+                    ],
+                },
+                {
+                    "displayName": "Washington Wizards",
+                    "injuries": [
+                        {
+                            "status": "Day-To-Day",
+                            "date": "2026-12-30T21:40Z",
+                            "athlete": {"displayName": "Bilal Coulibaly", "team": {"abbreviation": "WSH"}},
+                            "shortComment": "Coulibaly (ankle) is questionable Wednesday.",
+                            "details": {"type": "Ankle", "returnDate": "2026-12-30"},
+                        }
+                    ],
+                },
+                {
+                    "displayName": "New Orleans Pelicans",
+                    "injuries": [
+                        {
+                            "status": "Day-To-Day",
+                            "date": "2026-12-30T21:30Z",
+                            "athlete": {"displayName": "Zion Williamson", "team": {"abbreviation": "NO"}},
+                            "shortComment": "Williamson (hamstring) is questionable Wednesday at Detroit.",
+                            "details": {"type": "Hamstring", "returnDate": "2026-12-30"},
+                        }
+                    ],
+                },
+                {
+                    "displayName": "Houston Rockets",
+                    "injuries": [
+                        {
+                            "status": "Out",
+                            "date": "2026-12-30T22:15Z",
+                            "athlete": {"displayName": "Alperen Sengun", "team": {"abbreviation": "HOU"}},
+                            "shortComment": "Sengun (calf) has been ruled out for Wednesday's game at Golden State.",
+                            "details": {"type": "Calf", "returnDate": "2027-01-02"},
+                        }
+                    ],
+                },
+                {
+                    "displayName": "Golden State Warriors",
+                    "injuries": [
+                        {
+                            "status": "Out",
+                            "date": "2026-12-30T22:20Z",
+                            "athlete": {"displayName": "Stephen Curry", "team": {"abbreviation": "GS"}},
+                            "shortComment": "Curry (knee) has been ruled out for Wednesday's game against Houston.",
+                            "details": {"type": "Knee", "returnDate": "2027-01-01"},
+                        }
+                    ],
+                },
+            ]
+        }
+
+        espn_scoreboard_payload = {
+            "events": [
+                {
+                    "competitions": [
+                        {
+                            "competitors": [
+                                {
+                                    "team": {"abbreviation": "DET"},
+                                    "leaders": [
+                                        {"name": "reboundsPerGame", "leaders": [{"athlete": {"displayName": "Jalen Duren"}}]}
+                                    ],
+                                },
+                                {
+                                    "team": {"abbreviation": "NO"},
+                                    "leaders": [
+                                        {"name": "pointsPerGame", "leaders": [{"athlete": {"displayName": "Zion Williamson"}}]}
+                                    ],
+                                },
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "competitions": [
+                        {
+                            "competitors": [
+                                {
+                                    "team": {"abbreviation": "TOR"},
+                                    "leaders": [
+                                        {"name": "assistsPerGame", "leaders": [{"athlete": {"displayName": "Immanuel Quickley"}}]}
+                                    ],
+                                },
+                                {
+                                    "team": {"abbreviation": "WSH"},
+                                    "leaders": [
+                                        {"name": "pointsPerGame", "leaders": [{"athlete": {"displayName": "Bilal Coulibaly"}}]}
+                                    ],
+                                },
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "competitions": [
+                        {
+                            "competitors": [
+                                {
+                                    "team": {"abbreviation": "HOU"},
+                                    "leaders": [
+                                        {"name": "pointsPerGame", "leaders": [{"athlete": {"displayName": "Alperen Sengun"}}]}
+                                    ],
+                                },
+                                {
+                                    "team": {"abbreviation": "GS"},
+                                    "leaders": [
+                                        {"name": "pointsPerGame", "leaders": [{"athlete": {"displayName": "Stephen Curry"}}]}
+                                    ],
+                                },
+                            ]
+                        }
+                    ]
+                },
+            ]
+        }
+
+        pdf_enabled = {"value": True}
+        called_urls: List[str] = []
+
+        def _mock_http_fetcher(url: str, headers: Mapping[str, str], timeout_sec: float):
+            assert timeout_sec == HTTP_TIMEOUT_SEC == 5.0
+            called_urls.append(url)
+            if "boxscore_0022600473.json" in url:
+                return 200, json.dumps(boxscore_473_payload).encode("utf-8"), None
+            if "boxscore_" in url:
+                return 403, b"", "HTTP 403"
+            if "Injury-Report_2026-12-30_05_30PM.pdf" in url and pdf_enabled["value"]:
+                return 200, pdf_2230_bytes, None
+            if "ak-static.cms.nba.com/referee/injury/" in url:
+                return 404, b"", "HTTP 404"
+            if url.endswith("/injuries"):
+                return 200, json.dumps(espn_injuries_payload).encode("utf-8"), None
+            if "scoreboard" in url:
+                return 200, json.dumps(espn_scoreboard_payload).encode("utf-8"), None
+            raise AssertionError(f"Unexpected unmocked URL requested: {url}")
+
+        monitor.http_fetcher = _mock_http_fetcher
+        monitor._now_fn = lambda: dt.datetime(2026, 12, 30, 22, 35, tzinfo=dt.timezone.utc)
+
+        # 3. Trigger POST /api/injuries/refresh & GET /api/injuries/today
+        ref_res = client.post(
+            "/api/injuries/refresh",
+            json={"dataset_mode": "PLAYER_J1", "target_date": "2026-12-30"},
+        ).json()
+        assert ref_res["ok"] is True
+        assert ref_res["poll_interval_sec"] == 300
+        assert ref_res["poll_mode"] == "FAST_5M_PREGAME"
+        assert ref_res["sources"]["cdn_boxscore"]["lineup_locked_games"] == 1
+        assert ref_res["sources"]["nba_official_pdf"]["status"] == "OK"
+        assert ref_res["sources"]["espn_json"]["status"] == "OK"
+
+        today_res = client.get(
+            "/api/injuries/today?target_date=2026-12-30&dataset_mode=PLAYER_J1"
+        ).json()
+        assert today_res["ok"] is True
+        assert today_res["summary"] == {
+            "monitored_pending_games": 4,
+            "ready_count": 1,
+            "hold_gtd_count": 2,
+            "star_out_alert_count": 1,
+            "lineup_locked_count": 1,
+        }
+
+        by_gid = {g["game_id"]: g for g in today_res["games"]}
+        # NOP @ DET: Jalen Duren (DET) & Zion Williamson (NOP) Questionable -> HOLD_GTD with 18:30 ET & 15:30 PST
+        g_det = by_gid["0022600471"]
+        assert g_det["combo_safety_gate"]["gate_status"] == "HOLD_GTD"
+        assert g_det["combo_safety_gate"]["deadline_et"] == "18:30 ET"
+        assert "15:30" in g_det["combo_safety_gate"]["deadline_pst"]
+        det_players = {p["player_name"]: p for p in g_det["home_team_report"]["players"]}
+        assert det_players["Jalen Duren"]["status_code"] == "GTD"
+
+        # WAS @ TOR: Immanuel Quickley (TOR) Questionable -> HOLD_GTD with 19:00 ET & 16:00 PST
+        g_tor = by_gid["0022600472"]
+        assert g_tor["combo_safety_gate"]["gate_status"] == "HOLD_GTD"
+        assert g_tor["combo_safety_gate"]["deadline_et"] == "19:00 ET"
+        assert "16:00" in g_tor["combo_safety_gate"]["deadline_pst"]
+        tor_players = {p["player_name"]: p for p in g_tor["home_team_report"]["players"]}
+        assert tor_players["Immanuel Quickley"]["status_code"] == "GTD"
+
+        # BOS @ CHI: Source 1 Official Boxscore LINEUP_LOCKED -> READY
+        g_chi = by_gid["0022600473"]
+        assert g_chi["lineup_locked"] is True
+        assert g_chi["lineup_stage"] == "LINEUP_LOCKED"
+        assert g_chi["combo_safety_gate"]["gate_status"] == "READY"
+        assert len(g_chi["away_team_report"]["starters"]) == 5
+        assert len(g_chi["home_team_report"]["starters"]) == 5
+
+        # HOU @ GSW: Fresh Star Out after 19:00 UTC Last Sync -> STAR_OUT_ALERT
+        g_gsw = by_gid["0022600476"]
+        assert g_gsw["combo_safety_gate"]["gate_status"] == "STAR_OUT_ALERT"
+        assert g_gsw["combo_safety_gate"]["needs_sheet_resync"] is True
+
+        # 4. Verify GET /api/nba/nightly-board attaches live_injury_monitor & per-game combo_safety_gate
+        nb_live = client.get("/api/nba/nightly-board?target_date=2026-12-30&dataset_mode=PLAYER_J1").json()
+        assert nb_live["ok"] is True
+        assert nb_live["live_injury_monitor"]["summary"]["monitored_pending_games"] == 4
+        kov_games = {g["game_id"]: g for g in nb_live["kalshi_operational_view"]["games"]}
+        assert kov_games["0022600471"]["live_injury"]["combo_safety_gate"]["gate_status"] == "HOLD_GTD"
+        assert kov_games["0022600473"]["live_injury"]["combo_safety_gate"]["gate_status"] == "READY"
+        assert kov_games["0022600476"]["live_injury"]["combo_safety_gate"]["gate_status"] == "STAR_OUT_ALERT"
+
+        # 5. Simulate user re-syncing Google Sheets AFTER the star injury timestamp (22:34 UTC > 22:30 UTC)
+        #    -> STAR_OUT_ALERT must clear to READY dynamically!
+        _set_test_last_synced_at("2026-12-30T22:34:00+00:00")
+        today_after_resync = client.get(
+            "/api/injuries/today?target_date=2026-12-30&dataset_mode=PLAYER_J1"
+        ).json()
+        assert today_after_resync["summary"]["star_out_alert_count"] == 0
+        by_gid_resync = {g["game_id"]: g for g in today_after_resync["games"]}
+        assert by_gid_resync["0022600476"]["combo_safety_gate"]["gate_status"] == "READY"
+        assert by_gid_resync["0022600476"]["combo_safety_gate"]["needs_sheet_resync"] is False
+
+        # 6. Verify Safe PDF Fallback when ak-static.cms.nba.com PDF is unpublished (all 404s)
+        pdf_enabled["value"] = False
+        monitor._pdf_cache = None
+        fallback_res = client.post(
+            "/api/injuries/refresh",
+            json={"dataset_mode": "PLAYER_J1", "target_date": "2026-12-30"},
+        ).json()
+        assert fallback_res["ok"] is True
+        assert fallback_res["sources"]["nba_official_pdf"]["status"] == "FALLBACK_UNPUBLISHED"
+        assert fallback_res["sources"]["espn_json"]["status"] == "OK"
+        fb_by_gid = {g["game_id"]: g for g in fallback_res["games"]}
+        assert fb_by_gid["0022600472"]["combo_safety_gate"]["gate_status"] == "HOLD_GTD"
+
+        # 7. STRICT ZERO HISTORICAL BACKTEST & MODEL_PROB_UP MUTATION PROOF
+        dash_after_inj = client.get(
+            "/api/nba/walkforward-dashboard?dataset_mode=PLAYER_J1&decision_engine_mode=HYBRID_ASTRO_FORM"
+        ).json()
+        assert dash_after_inj["no_trade_count"] == 0
+        assert dash_after_inj["coverage_pct"] == 100.0
+        assert dash_after_inj["windows"] == dash_baseline["windows"]
+        assert dash_after_inj["hybrid_calibration"] == dash_baseline["hybrid_calibration"]
+        assert dash_after_inj["action_tiers_historical"] == dash_baseline["action_tiers_historical"]
+        after_probs = {
+            g["game_id"]: (
+                g["model_prob_up_pct"],
+                g["fair_cents"],
+                g["tier_key"],
+                g["action_tier"]["action_tier_key"],
+            )
+            for g in dash_after_inj["pending_games"]
+        }
+        assert after_probs == baseline_probs
+        assert all("live_injury" in g for g in dash_after_inj["pending_games"])
+
+
+

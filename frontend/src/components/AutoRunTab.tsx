@@ -26,8 +26,11 @@ import {
 import { CollapsibleBox } from './CollapsibleBox';
 import {
   ActionTiersHistoricalScorecard,
+  LiveInjuryMonitorStatusBar,
   SlateOperationalFourCards,
   SyncFreshnessBanner,
+  renderComboSafetyGateBadge,
+  renderGamePlayerStatusChips,
 } from './KalshiOperationalCards';
 import { ElementCell, ResultBadge, formatPrice } from './TableBadges';
 
@@ -66,6 +69,7 @@ export const AutoRunTab: React.FC<Props> = ({
 
   const [nightlyBoard, setNightlyBoard] = useState<NightlySignalBoardResponse | null>(null);
   const [loadingBoard, setLoadingBoard] = useState<boolean>(false);
+  const [refreshingInjuries, setRefreshingInjuries] = useState<boolean>(false);
   const [selectedComboMode, setSelectedComboMode] = useState<ComboBasketKey>(
     timeframe === 'TRICODE' ? 'TRICODE' : 'FULL_NAME'
   );
@@ -92,6 +96,22 @@ export const AutoRunTab: React.FC<Props> = ({
       setLoadingBoard(false);
     }
   }, [targetDate, timeframe, fullnameChainId, tricodeChainId]);
+
+  const handleManualRefreshInjuries = useCallback(async () => {
+    setRefreshingInjuries(true);
+    try {
+      await api.refreshInjuriesNow({
+        dataset_mode: timeframe,
+        timeframe,
+        target_date: targetDate || undefined,
+      });
+      await fetchNightlyBoard();
+    } catch {
+      await fetchNightlyBoard();
+    } finally {
+      setRefreshingInjuries(false);
+    }
+  }, [timeframe, targetDate, fetchNightlyBoard]);
 
   useEffect(() => {
     fetchNightlyBoard();
@@ -280,7 +300,17 @@ export const AutoRunTab: React.FC<Props> = ({
         }
         bodyClassName="p-3.5 border-t border-slate-200/80 space-y-3"
       >
-        {/* R1234 + 5 Operational Kalshi Tiers for Selected Night & Active Tab */}
+        {/* R1234 + 5 Operational Kalshi Tiers + Live 5-Min Pre-Game Lineup & Injury Monitor */}
+        <LiveInjuryMonitorStatusBar
+          monitor={
+            nightlyBoard?.live_injury_monitor ||
+            nightlyBoard?.kalshi_operational_view?.live_injury_monitor
+          }
+          isRefreshing={refreshingInjuries}
+          onManualRefresh={handleManualRefreshInjuries}
+          onAutoCountdownElapsed={fetchNightlyBoard}
+        />
+
         {nightlyBoard?.kalshi_operational_view && (
           <div className="space-y-2.5 pb-2 border-b border-slate-200">
             <SyncFreshnessBanner
@@ -379,7 +409,7 @@ export const AutoRunTab: React.FC<Props> = ({
             <thead className="bg-slate-100 border-b border-slate-200 text-slate-700 font-extrabold text-[11px]">
               <tr>
                 <th className="px-2.5 py-2">ساعت شروع</th>
-                <th className="px-2.5 py-2">مسابقه و رکورد فصل پیش از بازی</th>
+                <th className="px-2.5 py-2">مسابقه، رکورد فصل و مصدومان زنده / گیت کمبو</th>
                 <th className="px-2.5 py-2">استادیوم میزبان و افق (ASC/MC)</th>
                 <th className="px-2.5 py-2 text-center bg-orange-50/80 text-orange-950">
                   نام کامل FULL_NAME (رأی · گیت NO_TRADE)
@@ -426,8 +456,8 @@ export const AutoRunTab: React.FC<Props> = ({
                         </div>
                       </td>
 
-                      <td className="px-2.5 py-2 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5" dir="ltr">
+                      <td className="px-2.5 py-2">
+                        <div className="flex flex-wrap items-center gap-1.5" dir="ltr">
                           {isSelected && (
                             <span className="rounded bg-slate-900 text-amber-300 px-1.5 py-0.2 text-[10px] font-mono font-extrabold">
                               ★ فعال
@@ -436,6 +466,8 @@ export const AutoRunTab: React.FC<Props> = ({
                           <span className="font-mono text-xs font-extrabold text-slate-900">
                             {g.matchup}
                           </span>
+                          {g.live_injury?.combo_safety_gate &&
+                            renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
                         </div>
                         <div className="text-[10px] text-slate-500" dir="ltr">
                           {g.away_full_name} @ {g.home_full_name}
@@ -448,6 +480,7 @@ export const AutoRunTab: React.FC<Props> = ({
                               : ''}
                           </div>
                         )}
+                        {renderGamePlayerStatusChips(g.live_injury, 3)}
                       </td>
 
                       <td className="px-2.5 py-2 whitespace-nowrap">
