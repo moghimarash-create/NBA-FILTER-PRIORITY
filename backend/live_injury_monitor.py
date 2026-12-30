@@ -193,28 +193,29 @@ HttpFetcherFn = Callable[[str, Mapping[str, str], float], RawHttpResponse]
 def _default_http_fetcher(url: str, headers: Mapping[str, str], timeout_sec: float = HTTP_TIMEOUT_SEC) -> RawHttpResponse:
     """
     Fast 5-second HTTP GET without API keys.
-    Uses `curl_cffi` Chrome TLS session for `cdn.nba.com` / `ak-static.cms.nba.com` (preventing Akamai 403s)
-    with automatic `httpx` fallback.
+    Uses `curl_cffi` Chrome TLS session for `nba.com` and `espn.com` (preventing Akamai/CloudFront WAF 403s
+    on cloud datacenter IPs) with automatic `httpx` fallback.
     """
-    is_nba_host = "nba.com" in url
-    if is_nba_host:
-        try:
-            from curl_cffi import requests as creq
+    cffi_err: Optional[str] = None
+    try:
+        from curl_cffi import requests as creq
 
-            with creq.Session(impersonate="chrome") as sess:
-                resp = sess.get(url, headers=dict(headers), timeout=timeout_sec)
-                return int(resp.status_code), bytes(resp.content), None
-        except ImportError:
-            pass
-        except Exception as exc:
-            return 0, b"", f"{type(exc).__name__}: {exc}"
+        with creq.Session(impersonate="chrome") as sess:
+            resp = sess.get(url, headers=dict(headers), timeout=timeout_sec)
+            st_code = int(resp.status_code)
+            if st_code != 403 or "nba.com" in url:
+                return st_code, bytes(resp.content), None
+    except ImportError:
+        pass
+    except Exception as exc:
+        cffi_err = f"{type(exc).__name__}: {exc}"
 
     try:
         with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
             resp = client.get(url, headers=dict(headers))
             return int(resp.status_code), bytes(resp.content), None
     except Exception as exc:
-        return 0, b"", f"{type(exc).__name__}: {exc}"
+        return 0, b"", cffi_err or f"{type(exc).__name__}: {exc}"
 
 
 def _atomic_write_json(target_path: Path, data: Any) -> None:
