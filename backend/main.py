@@ -60,6 +60,7 @@ from .nba_analytics import (
     export_analytics_report_xlsx,
 )
 from .nba_arenas_config import list_all_30_teams_audit
+from .kalshi_live_prices import KalshiLivePriceFeed
 from .live_injury_monitor import LiveInjuryMonitor
 from .nba_results_updater import NBAResultsUpdater
 from .pregame_form_engine import PregameDecisionCoordinator
@@ -551,6 +552,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         decision_coordinator=decision_coordinator,
         smart_engine=smart_engine,
     )
+    kalshi_price_feed = KalshiLivePriceFeed()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -578,6 +580,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
     app.state.decision_coordinator = decision_coordinator
     app.state.results_updater = results_updater
     app.state.injury_monitor = injury_monitor
+    app.state.kalshi_price_feed = kalshi_price_feed
 
     app.add_middleware(
         CORSMiddleware,
@@ -1233,6 +1236,13 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
         )
         return {k: v for k, v in view.items() if k != "games_by_id"}
 
+    # ---- Read-Only Public Unauthenticated Live Kalshi NBA Market Feed (`GET /api/kalshi/live-prices`) ----
+    @app.get("/api/kalshi/live-prices")
+    def api_get_kalshi_live_prices(
+        refresh: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        return kalshi_price_feed.get_snapshot(force_refresh=bool(refresh))
+
     # ---- Top Dashboard: 100% Coverage (`NO_TRADE = 0`) 3-Tier Walk-Forward & PENDING Decision Desk ----
     @app.get("/api/nba/walkforward-dashboard")
     def api_nba_walkforward_dashboard(
@@ -1259,6 +1269,7 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 dataset_mode=dash_payload.get("dataset_mode") or DEFAULT_DATASET_MODE,
                 target_date=dash_payload.get("selected_pending_date"),
                 allow_network_if_cold=True,
+                kalshi_price_feed=kalshi_price_feed,
             )
         return dash_payload
 
@@ -1319,19 +1330,30 @@ def create_app(data_dir: Optional[Path] = None) -> FastAPI:
                 dataset_mode=eff_norm_mode,
                 target_date=op_view.get("target_date") or resolved_dt,
                 allow_network_if_cold=True,
+                kalshi_price_feed=kalshi_price_feed,
             )
             board["kalshi_operational_view"] = op_view
             board["live_injury_monitor"] = mon_hdr
+            if op_view.get("kalshi_live_feed") is not None:
+                board["kalshi_live_feed"] = op_view["kalshi_live_feed"]
             if not board.get("target_date"):
                 board["target_date"] = op_view["target_date"]
             op_by_gid = {
-                str(g.get("game_id")): g.get("live_injury")
+                str(g.get("game_id")): g
                 for g in (op_view.get("games") or [])
-                if g.get("game_id") and g.get("live_injury")
+                if g.get("game_id")
             }
             for bg in board.get("games") or []:
-                if isinstance(bg, dict) and bg.get("game_id") in op_by_gid:
-                    bg["live_injury"] = op_by_gid[str(bg["game_id"])]
+                if isinstance(bg, dict) and str(bg.get("game_id") or "") in op_by_gid:
+                    src_g = op_by_gid[str(bg["game_id"])]
+                    if src_g.get("live_injury"):
+                        bg["live_injury"] = src_g["live_injury"]
+                    if src_g.get("kalshi_market"):
+                        bg["kalshi_market"] = src_g["kalshi_market"]
+                    if src_g.get("fair_adj_cents") is not None:
+                        bg["fair_adj_cents"] = src_g["fair_adj_cents"]
+                        bg["fair_adj_prob_pct"] = src_g.get("fair_adj_prob_pct")
+                        bg["has_injury_adjustment"] = src_g.get("has_injury_adjustment", False)
         else:
             mon_view = injury_monitor.build_view(
                 dataset_mode=eff_norm_mode,

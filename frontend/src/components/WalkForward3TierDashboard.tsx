@@ -30,6 +30,7 @@ import {
   SlateOperationalFourCards,
   SyncFreshnessBanner,
   renderActionTierBadge,
+  renderComboRoleBadge,
   renderComboSafetyGateBadge,
   renderGamePlayerStatusChips,
 } from './KalshiOperationalCards';
@@ -505,6 +506,7 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
           {/* Live 5-Min Pre-Game Lineup & Injury Monitor Bar + Data Freshness Indicator */}
           <LiveInjuryMonitorStatusBar
             monitor={dashboard.live_injury_monitor}
+            kalshiFeed={dashboard.kalshi_live_feed}
             isRefreshing={isRefreshingInjuries}
             onManualRefresh={handleManualInjuryRefresh}
             onAutoCountdownElapsed={onRefresh}
@@ -558,7 +560,9 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
             </div>
 
             <div className="text-[11px] text-slate-500 font-semibold">
-              مرتب‌شده به ترتیب زمان شروع بازی (Tip-Off UTC) · قیمت منصفانه برحسب سنت (<b className="font-mono">¢</b>) برای مقایسه سریع با قراردادهای Kalshi
+              مرتب‌شده به ترتیب زمان شروع بازی (Tip-Off UTC) · نمایش <b className="font-mono">Fair ¢</b> پایه،{' '}
+              <b className="font-mono">Injury-Adjusted Fair ¢</b>، قیمت زنده <b className="font-mono">Kalshi ¢</b> و{' '}
+              <b className="font-mono">Edge ¢</b>
             </div>
           </div>
 
@@ -584,7 +588,7 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
                       تایر عملیاتی Kalshi و گیت ایمنی کمبو
                     </th>
                     <th className="py-2 px-2.5 text-center font-extrabold">
-                      Fair Prob% و قیمت منصفانه (¢)
+                      Fair ¢ · Injury-Adj Fair ¢ · Kalshi Live ¢ &amp; Edge ¢
                     </th>
                     <th className="py-2 px-2.5 text-center font-extrabold">
                       مقایسه فنی IDX_5_FORM (میزبان vs میهمان)
@@ -601,6 +605,12 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
                     const f = g.idx_5_form;
                     const ast = g.astro_twins;
                     const at = g.action_tier;
+                    const km = g.kalshi_market;
+                    const adjFairCents = g.fair_adj_cents ?? g.fair_cents;
+                    const adjFairPct = g.fair_adj_prob_pct ?? g.fair_prob_pct;
+                    const deltaSel = g.injury_logit_delta_selected ?? 0;
+                    const kalshiCents = km?.available ? km.kalshi_live_cents : null;
+                    const edgeCents = km?.available ? km.edge_cents : null;
                     return (
                       <tr key={g.game_id} className="hover:bg-orange-50/30 transition-colors">
                         <td className="py-2.5 px-2.5">
@@ -651,9 +661,21 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
 
                         <td className="py-2.5 px-2.5 text-center">
                           <div className="flex flex-col items-center gap-1">
-                            {renderActionTierBadge(at)}
+                            <div className="flex flex-wrap items-center justify-center gap-1">
+                              {renderActionTierBadge(at)}
+                              {g.combo_leg_role && renderComboRoleBadge(g.combo_leg_role)}
+                            </div>
                             {g.live_injury?.combo_safety_gate &&
                               renderComboSafetyGateBadge(g.live_injury.combo_safety_gate)}
+                            {km?.market_sanity_veto && (
+                              <span
+                                data-testid={`desk-market-veto-${g.game_id}`}
+                                title={km.veto_reason_fa || ''}
+                                className="rounded bg-rose-600 text-white px-2 py-0.5 text-[10px] font-extrabold shadow-2xs"
+                              >
+                                {km.veto_badge_fa || '⚠️ شکاف منفی بازار (Market Sanity Veto)'}
+                              </span>
+                            )}
                             {at?.action_tier_key === 'TIER_U' && (
                               <span
                                 dir="ltr"
@@ -675,15 +697,58 @@ export const WalkForward3TierDashboard: React.FC<Props> = ({
                           </div>
                         </td>
 
-                        <td className="py-2.5 px-2.5 text-center font-mono ltr-num">
-                          <div className="text-sm font-extrabold text-slate-900">
-                            {g.fair_prob_pct.toFixed(1)}% ·{' '}
-                            <span className="rounded bg-amber-100 border border-amber-300 text-amber-950 px-1.5 py-0.2">
+                        <td className="py-2.5 px-2.5 text-center font-mono ltr-num space-y-1">
+                          <div className="text-xs font-extrabold text-slate-800">
+                            Fair پایه: {g.fair_prob_pct.toFixed(1)}% ·{' '}
+                            <span className="rounded bg-slate-100 border border-slate-300 text-slate-900 px-1.5 py-0.2">
                               {g.fair_cents}¢
                             </span>
                           </div>
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            Home(UP): {g.fair_up_cents}¢ | Away(DN): {g.fair_down_cents}¢
+                          <div className="text-xs font-extrabold">
+                            <span className="font-sans text-[10px] text-slate-600">Injury-Adjusted Fair: </span>
+                            <span
+                              className={`rounded border px-1.5 py-0.2 ${
+                                g.has_injury_adjustment
+                                  ? deltaSel < 0
+                                    ? 'bg-rose-50 border-rose-300 text-rose-900'
+                                    : 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                                  : 'bg-amber-50 border-amber-300 text-amber-950'
+                              }`}
+                            >
+                              {adjFairPct.toFixed(1)}% · {adjFairCents}¢
+                              {g.has_injury_adjustment
+                                ? ` (${deltaSel >= 0 ? '+' : ''}${deltaSel.toFixed(2)}L)`
+                                : ''}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-center gap-1 text-[11px]">
+                            {kalshiCents !== null ? (
+                              <>
+                                <span className="rounded bg-slate-900 text-cyan-300 px-1.5 py-0.2 font-extrabold">
+                                  Kalshi Live: {kalshiCents}¢
+                                </span>
+                                {edgeCents !== null && (
+                                  <span
+                                    className={`rounded border px-1.5 py-0.2 font-extrabold ${
+                                      edgeCents >= 4
+                                        ? 'bg-emerald-600 border-emerald-700 text-white'
+                                        : edgeCents >= 0
+                                        ? 'bg-emerald-100 border-emerald-300 text-emerald-950'
+                                        : 'bg-amber-100 border-amber-300 text-amber-950'
+                                    }`}
+                                  >
+                                    Edge: {edgeCents >= 0 ? '+' : ''}
+                                    {edgeCents}¢
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="text-[10px] text-slate-400">Kalshi Live: —</span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            Home(UP): {g.fair_adj_up_cents ?? g.fair_up_cents}¢ | Away(DN):{' '}
+                            {g.fair_adj_down_cents ?? g.fair_down_cents}¢
                           </div>
                         </td>
 

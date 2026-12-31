@@ -19,11 +19,13 @@ import {
 import {
   ActionTierKey,
   ActionTierWindowSummary,
+  ComboLegRole,
   ComboSafetyGateInfo,
   DatasetMode,
   GameActionTierInfo,
   GameDecisionCard,
   GameLiveInjuryOverlay,
+  KalshiLiveFeedHeader,
   LiveInjuryMonitorHeader,
   LiveInjuryPlayerChip,
   SlateOperationalBaskets,
@@ -48,6 +50,124 @@ export function formatSyncTimestamp(iso?: string | null): string {
   } catch {
     return iso;
   }
+}
+
+export function renderComboRoleBadge(role?: ComboLegRole | string | null) {
+  if (!role) return null;
+  if (role === 'ANCHOR_H') {
+    return (
+      <span
+        data-testid="combo-role-anchor-h"
+        className="inline-flex items-center gap-0.5 rounded bg-violet-700 text-white font-mono text-[10px] font-extrabold px-1.5 py-0.5 shadow-2xs whitespace-nowrap"
+      >
+        <span>ANCHOR_H ★</span>
+      </span>
+    );
+  }
+  if (role === 'VALUE_PLUS') {
+    return (
+      <span
+        data-testid="combo-role-value-plus"
+        className="inline-flex items-center gap-0.5 rounded bg-indigo-600 text-amber-200 font-mono text-[10px] font-extrabold px-1.5 py-0.5 shadow-2xs whitespace-nowrap"
+      >
+        <span>VALUE_PLUS ★</span>
+      </span>
+    );
+  }
+  if (role === 'COMBO_CORE') {
+    return (
+      <span className="inline-flex items-center gap-0.5 rounded bg-emerald-600 text-white font-mono text-[10px] font-extrabold px-1.5 py-0.5 whitespace-nowrap">
+        <span>CORE ★</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-0.5 rounded bg-sky-100 border border-sky-300 text-sky-950 font-mono text-[10px] font-extrabold px-1.5 py-0.5 whitespace-nowrap">
+      <span>PLUS</span>
+    </span>
+  );
+}
+
+export function renderKalshiMarketStrip(g: GameDecisionCard, compact = false) {
+  if (g.actual_dir !== 'PENDING') return null;
+  const km = g.kalshi_market;
+  const baseFair = g.fair_cents;
+  const adjFair = g.fair_adj_cents ?? baseFair;
+  const hasInjAdj = Boolean(g.has_injury_adjustment && adjFair !== baseFair);
+  const logitDelta = g.injury_logit_delta_selected ?? 0;
+  const liveCents = km?.available ? km.kalshi_live_cents : null;
+  const edgeCents = km?.available ? km.edge_cents : null;
+  const isVeto = Boolean(km?.market_sanity_veto);
+
+  return (
+    <div
+      data-testid={`kalshi-market-strip-${g.game_id}`}
+      className="flex flex-wrap items-center gap-1 font-mono text-[10px] ltr-num"
+      dir="ltr"
+    >
+      <span className="rounded bg-slate-100 border border-slate-300 text-slate-800 px-1.5 py-0.2 font-bold">
+        Fair: {baseFair}¢
+      </span>
+      <span
+        title={
+          g.has_injury_adjustment
+            ? `Injury-Adjusted Fair ¢ (ΔLogit: ${logitDelta >= 0 ? '+' : ''}${logitDelta.toFixed(2)})`
+            : 'Injury-Adjusted Fair ¢ (بدون غایب تازه ستاره)'
+        }
+        className={`rounded border px-1.5 py-0.2 font-extrabold ${
+          hasInjAdj
+            ? logitDelta < 0
+              ? 'bg-rose-50 border-rose-300 text-rose-900'
+              : 'bg-emerald-50 border-emerald-300 text-emerald-900'
+            : 'bg-amber-50 border-amber-200 text-amber-950'
+        }`}
+      >
+        Adj: {adjFair}¢
+        {g.has_injury_adjustment
+          ? ` (${logitDelta >= 0 ? '+' : ''}${logitDelta.toFixed(2)}L)`
+          : ''}
+      </span>
+
+      {liveCents !== null ? (
+        <>
+          <span className="rounded bg-slate-900 text-cyan-300 px-1.5 py-0.2 font-extrabold">
+            Kalshi: {liveCents}¢
+          </span>
+          {edgeCents !== null && (
+            <span
+              className={`rounded border px-1.5 py-0.2 font-extrabold ${
+                edgeCents >= 4
+                  ? 'bg-emerald-600 border-emerald-700 text-white'
+                  : edgeCents >= 0
+                  ? 'bg-emerald-100 border-emerald-300 text-emerald-950'
+                  : 'bg-amber-100 border-amber-300 text-amber-950'
+              }`}
+            >
+              Edge: {edgeCents >= 0 ? '+' : ''}
+              {edgeCents}¢
+            </span>
+          )}
+        </>
+      ) : (
+        !compact && (
+          <span className="rounded bg-slate-100 border border-slate-200 text-slate-500 px-1.5 py-0.2">
+            Kalshi: —
+          </span>
+        )
+      )}
+
+      {isVeto && (
+        <span
+          dir="rtl"
+          data-testid={`market-sanity-veto-${g.game_id}`}
+          title={km?.veto_reason_fa || 'Market Sanity Veto (>12¢ below Base Fair ¢)'}
+          className="rounded bg-rose-600 text-white px-1.5 py-0.2 font-sans text-[10px] font-extrabold shadow-2xs"
+        >
+          {km?.veto_badge_fa || '⚠️ شکاف منفی بازار (>12¢)'}
+        </span>
+      )}
+    </div>
+  );
 }
 
 export function renderActionTierBadge(info?: GameActionTierInfo | null) {
@@ -148,6 +268,7 @@ export function renderComboSafetyGateBadge(
     );
   }
 
+  const selFresh15g = gate.selected_team_fresh_star_outs_15g || [];
   return (
     <div
       data-testid="combo-safety-gate-ready"
@@ -168,6 +289,11 @@ export function renderComboSafetyGateBadge(
             : `READY · گزارش تمیز (${gate.selected_team_tricode})`}
         </span>
       </span>
+      {selFresh15g.length > 0 && (
+        <span className="text-[10px] font-extrabold text-rose-700 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.2">
+          FRESH_STAR_OUT فرم: {selFresh15g.join(', ')} (−0.28L)
+        </span>
+      )}
       {!compact && !gate.lineup_locked && (
         <span dir="ltr" className="text-[10px] font-mono text-slate-500">
           Lock: {gate.deadline_et} / {gate.deadline_pst}
@@ -182,10 +308,19 @@ function renderSinglePlayerChip(chip: LiveInjuryPlayerChip, idx: number) {
   let cls = 'bg-slate-100 border-slate-300 text-slate-700';
   let tag: string = ct;
   if (ct === 'OUT') {
-    cls = chip.is_fresh_since_sheet_sync
-      ? 'bg-rose-600 border-rose-700 text-white'
-      : 'bg-rose-50 border-rose-300 text-rose-900';
-    tag = chip.is_fresh_since_sheet_sync ? 'OUT⚡' : 'OUT';
+    if (chip.is_long_term_out) {
+      cls = 'bg-slate-100 border-slate-300 text-slate-600';
+      tag =
+        typeof chip.consecutive_missed_games === 'number'
+          ? `LONG_OUT·${chip.consecutive_missed_games}g·فرم`
+          : 'LONG_OUT·فرم';
+    } else if (chip.is_fresh_star_out || chip.is_fresh_since_sheet_sync) {
+      cls = 'bg-rose-600 border-rose-700 text-white';
+      tag = chip.is_fresh_star_out ? 'FRESH_OUT⚡' : 'OUT⚡';
+    } else {
+      cls = 'bg-rose-50 border-rose-300 text-rose-900';
+      tag = 'OUT';
+    }
   } else if (ct === 'GTD') {
     cls = 'bg-amber-100 border-amber-400 text-amber-950';
     tag = 'GTD';
@@ -197,11 +332,12 @@ function renderSinglePlayerChip(chip: LiveInjuryPlayerChip, idx: number) {
     tag = 'ACTIVE';
   }
 
+  const absInfo = chip.absence_label_fa ? ` · ${chip.absence_label_fa}` : '';
   return (
     <span
       key={`${chip.team_tricode}-${chip.player_name}-${idx}`}
       dir="ltr"
-      title={`${chip.team_tricode} · ${chip.player_name} (${chip.raw_status}) — ${chip.reason} [${chip.source}]`}
+      title={`${chip.team_tricode} · ${chip.player_name} (${chip.raw_status}${absInfo}) — ${chip.reason} [${chip.source}]`}
       className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.2 font-mono text-[10px] font-bold whitespace-nowrap ${cls}`}
     >
       <span className="opacity-80">{chip.team_tricode}:</span>
@@ -233,6 +369,7 @@ export function renderGamePlayerStatusChips(
 
 interface LiveMonitorBarProps {
   monitor?: LiveInjuryMonitorHeader | null;
+  kalshiFeed?: KalshiLiveFeedHeader | null;
   isRefreshing?: boolean;
   onManualRefresh?: () => void;
   onAutoCountdownElapsed?: () => void;
@@ -240,6 +377,7 @@ interface LiveMonitorBarProps {
 
 export const LiveInjuryMonitorStatusBar: React.FC<LiveMonitorBarProps> = ({
   monitor,
+  kalshiFeed,
   isRefreshing = false,
   onManualRefresh,
   onAutoCountdownElapsed,
@@ -327,6 +465,23 @@ export const LiveInjuryMonitorStatusBar: React.FC<LiveMonitorBarProps> = ({
           <Activity className="h-3 w-3 text-cyan-400" />
           <span>Next Auto: {formatCountdown(remainingSec)}</span>
         </span>
+
+        {kalshiFeed && (
+          <span
+            dir="ltr"
+            data-testid="kalshi-live-feed-pill"
+            className={`rounded border px-2 py-0.5 font-mono text-[10px] font-extrabold ${
+              kalshiFeed.available
+                ? 'bg-cyan-950 border-cyan-500/70 text-cyan-200'
+                : 'bg-slate-800 border-slate-600 text-slate-300'
+            }`}
+          >
+            Kalshi Live (2m):{' '}
+            {kalshiFeed.available
+              ? `OK · ${kalshiFeed.markets_count ?? 0} mkts`
+              : kalshiFeed.status || 'Fallback'}
+          </span>
+        )}
 
         {sum && sum.monitored_pending_games > 0 && (
           <div className="inline-flex flex-wrap items-center gap-1 text-[10px] font-mono font-extrabold">
@@ -449,13 +604,15 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
 }) => {
   if (!baskets) return null;
   const { combo_basket, tier_h_basket, tier_u_basket, tier_x_basket } = baskets;
+  const splitCombos = combo_basket.split_combos;
+  const heldList = combo_basket.held_or_vetoed_games || [];
 
   return (
     <div
       data-testid="kalshi-operational-4cards"
       className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5"
     >
-      {/* Card 1: Tonight's Combo Basket (COMBO_CORE ★ + COMBO_PLUS) */}
+      {/* Card 1: Tonight's Upgraded Kalshi Combo Basket (CORE ★ + ANCHOR_H ★ + VALUE_PLUS ★) */}
       <div
         data-testid="op-card-combo-basket"
         className="rounded-xl border-2 border-emerald-300 bg-gradient-to-br from-emerald-50/90 via-white to-sky-50/50 p-3 flex flex-col justify-between gap-2 shadow-2xs"
@@ -464,71 +621,128 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
           <div className="flex items-center justify-between gap-1.5">
             <span className="text-xs font-extrabold text-emerald-950 flex items-center gap-1">
               <Sparkles className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
-              <span>سبد کمبوی امشب</span>
+              <span>سبد کمبوی امشب Kalshi</span>
             </span>
             <span className="rounded bg-emerald-600 text-white font-mono text-[10px] font-extrabold px-1.5 py-0.5 ltr-num">
-              Core:{combo_basket.core_count} + Plus:{combo_basket.plus_count}
+              Anchors:{combo_basket.core_count} + Value:{combo_basket.plus_count}
             </span>
           </div>
-          <div className="text-[10px] text-slate-600 font-semibold">
-            هسته (<b className="font-mono">COMBO_CORE ★</b> تا <b className="font-mono">Fair ¢</b>) · مکمل (
-            <b className="font-mono">COMBO_PLUS</b> فقط ≤ <b className="font-mono">Fair−4¢</b>)
+          <div className="text-[10px] text-slate-600 font-semibold leading-snug">
+            پایه‌های تمیز <b className="font-mono">READY</b>: <b className="font-mono">CORE ★ / ANCHOR_H ★</b> تا سقف{' '}
+            <b className="font-mono">Fair_Adj ¢</b> · <b className="font-mono">VALUE_PLUS ★</b> (≥68% و ≤{' '}
+            <b className="font-mono">Fair_Adj−4¢</b>)
           </div>
+
+          {/* Balanced Independent Split Combos (2+2 or 3+2) when 4 or 5 legs qualify */}
+          {splitCombos && splitCombos.combos.length === 2 && (
+            <div
+              data-testid="split-combos-banner"
+              className="rounded-lg border-2 border-amber-400 bg-gradient-to-r from-amber-50 via-white to-emerald-50 p-2 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold text-amber-950">
+                <span>⚡ {splitCombos.title_fa}</span>
+                <span dir="ltr" className="rounded bg-slate-900 text-amber-300 font-mono px-1.5 py-0.2">
+                  Split {splitCombos.mode}
+                </span>
+              </div>
+              {splitCombos.combos.map((sc) => (
+                <div
+                  key={sc.combo_id || sc.title_fa}
+                  className="rounded border border-amber-200 bg-white px-2 py-1 text-[10px] space-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-1 font-extrabold text-slate-900">
+                    <span>{sc.title_fa}</span>
+                    <span dir="ltr" className="font-mono text-emerald-800">
+                      Fair {sc.combined_fair_prob_pct}% ({sc.combined_fair_cents}¢)
+                      {sc.combined_kalshi_cents != null
+                        ? ` · Kalshi ${sc.combined_kalshi_cents}¢ (${
+                            (sc.combined_edge_cents ?? 0) >= 0 ? '+' : ''
+                          }${sc.combined_edge_cents ?? 0}¢)`
+                        : ''}
+                    </span>
+                  </div>
+                  <div dir="ltr" className="font-mono text-[10px] text-slate-700">
+                    {sc.legs
+                      .map(
+                        (lg) =>
+                          `${lg.recommended_team_tricode}${
+                            lg.kalshi_live_cents != null ? `@${lg.kalshi_live_cents}¢` : `(${lg.fair_cents}¢)`
+                          }`
+                      )
+                      .join(' + ')}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           {combo_basket.total_count === 0 ? (
             <div className="rounded-lg border border-dashed border-emerald-200 bg-white/80 p-2 text-[11px] text-slate-500">
-              در این شب هیچ مسابقه هم‌جهت Core یا Plus یافت نشد.
+              در این لحظه هیچ پایه کمبوی تاییدشده (READY با قیمت مجاز Kalshi و بدون شکاف بازار) فعال نیست.
             </div>
           ) : (
             <div className="space-y-1.5">
-              {combo_basket.core_games.map((g) => (
-                <div
-                  key={g.game_id}
-                  onClick={() => onSelectGame?.(g.date, g.game_id)}
-                  className="rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50/60 px-2 py-1.5 space-y-1 text-[11px] cursor-pointer transition"
-                >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <div className="flex items-center gap-1">
-                      <span className="rounded bg-emerald-600 text-white font-mono text-[9px] font-extrabold px-1">
-                        CORE ★
-                      </span>
-                      <span dir="ltr" className="font-mono font-extrabold text-slate-900">
-                        {g.matchup}
-                      </span>
-                    </div>
-                    <div dir="ltr" className="font-mono font-extrabold text-emerald-900">
-                      {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} · Fair {g.fair_cents}¢
-                    </div>
-                  </div>
-                  {g.live_injury && (
-                    <div className="pt-0.5 border-t border-emerald-100">
-                      {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
-                      {renderGamePlayerStatusChips(g.live_injury, 2)}
-                    </div>
-                  )}
-                </div>
-              ))}
-              {combo_basket.plus_games.map((g) => {
-                const maxEntry = g.action_tier?.max_buy_cents ?? Math.max(1, g.fair_cents - 4);
+              {combo_basket.core_games.map((g) => {
+                const role = g.combo_leg_role || 'COMBO_CORE';
+                const recTeam = g.action_tier?.recommended_team_tricode || g.predicted_team_tricode;
+                const effFair = g.fair_adj_cents ?? g.fair_cents;
                 return (
                   <div
                     key={g.game_id}
                     onClick={() => onSelectGame?.(g.date, g.game_id)}
-                    className="rounded-lg border border-sky-200 bg-white hover:bg-sky-50/60 px-2 py-1.5 space-y-1 text-[11px] cursor-pointer transition"
+                    className={`rounded-lg border bg-white px-2 py-1.5 space-y-1 text-[11px] cursor-pointer transition ${
+                      role === 'ANCHOR_H'
+                        ? 'border-violet-300 hover:bg-violet-50/50'
+                        : 'border-emerald-300 hover:bg-emerald-50/60'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-1.5">
                       <div className="flex items-center gap-1">
-                        <span className="rounded bg-sky-100 border border-sky-300 text-sky-950 font-mono text-[9px] font-extrabold px-1">
-                          PLUS
+                        {renderComboRoleBadge(role)}
+                        <span dir="ltr" className="font-mono font-extrabold text-slate-900">
+                          {g.matchup}
                         </span>
+                      </div>
+                      <div dir="ltr" className="font-mono font-extrabold text-emerald-900">
+                        {recTeam} · Adj {effFair}¢
+                      </div>
+                    </div>
+                    {renderKalshiMarketStrip(g, true)}
+                    {g.live_injury && (
+                      <div className="pt-0.5 border-t border-emerald-100">
+                        {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
+                        {renderGamePlayerStatusChips(g.live_injury, 2)}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {combo_basket.plus_games.map((g) => {
+                const role = g.combo_leg_role || 'COMBO_PLUS';
+                const effFair = g.fair_adj_cents ?? g.fair_cents;
+                const maxEntry = Math.max(1, effFair - 4);
+                return (
+                  <div
+                    key={g.game_id}
+                    onClick={() => onSelectGame?.(g.date, g.game_id)}
+                    className={`rounded-lg border bg-white px-2 py-1.5 space-y-1 text-[11px] cursor-pointer transition ${
+                      role === 'VALUE_PLUS'
+                        ? 'border-indigo-300 hover:bg-indigo-50/50'
+                        : 'border-sky-200 hover:bg-sky-50/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1">
+                        {renderComboRoleBadge(role)}
                         <span dir="ltr" className="font-mono font-bold text-slate-800">
                           {g.matchup}
                         </span>
                       </div>
-                      <div dir="ltr" className="font-mono text-[10px] font-extrabold text-sky-950">
-                        {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} · Fair {g.fair_cents}¢ (≤{maxEntry}¢)
+                      <div dir="ltr" className="font-mono text-[10px] font-extrabold text-indigo-950">
+                        {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} · ≤{maxEntry}¢
                       </div>
                     </div>
+                    {renderKalshiMarketStrip(g, true)}
                     {g.live_injury && (
                       <div className="pt-0.5 border-t border-sky-100">
                         {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
@@ -540,26 +754,55 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
               })}
             </div>
           )}
+
+          {heldList.length > 0 && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-1.5 space-y-1 text-[10px]">
+              <div className="font-extrabold text-amber-950">
+                کاندیداهای خارج‌شده از کمبوی خودکار ({heldList.length}):
+              </div>
+              {heldList.slice(0, 4).map((hg) => (
+                <div
+                  key={hg.game_id}
+                  className={`flex items-center justify-between gap-1 rounded px-1.5 py-0.5 ${
+                    hg.market_sanity_veto
+                      ? 'bg-rose-100 text-rose-950 font-extrabold'
+                      : 'bg-white/90 text-slate-700'
+                  }`}
+                >
+                  <span dir="ltr" className="font-mono font-bold shrink-0">
+                    {hg.matchup} ({hg.recommended_team_tricode})
+                  </span>
+                  <span className="truncate text-[9.5px]">{hg.reason_fa}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="pt-1.5 border-t border-emerald-200/80 flex flex-col gap-1 text-[10px] font-mono ltr-num">
           {combo_basket.core_2leg ? (
             <div className="rounded bg-slate-900 text-amber-300 px-2 py-1 flex items-center justify-between">
-              <span>2-Leg Core Fair:</span>
+              <span>2-Leg Fair_Adj:</span>
               <span className="font-extrabold">
-                {combo_basket.core_2leg.combined_fair_prob_pct}% ({combo_basket.core_2leg.combined_fair_cents}¢ ·{' '}
-                {combo_basket.core_2leg.breakeven_decimal_odds}x)
+                {combo_basket.core_2leg.combined_fair_prob_pct}% ({combo_basket.core_2leg.combined_fair_cents}¢
+                {combo_basket.core_2leg.combined_kalshi_cents != null
+                  ? ` vs Kalshi ${combo_basket.core_2leg.combined_kalshi_cents}¢`
+                  : ` · ${combo_basket.core_2leg.breakeven_decimal_odds}x`}
+                )
               </span>
             </div>
           ) : (
-            <div className="text-slate-500 font-sans">کمبوی ۲تایی Core نیاز به حداقل ۲ بازی Core ★ دارد.</div>
+            <div className="text-slate-500 font-sans">کمبوی ۲تایی نیاز به حداقل ۲ پایه تاییدشده دارد.</div>
           )}
           {combo_basket.core_3leg && (
             <div className="rounded bg-emerald-950 text-emerald-200 px-2 py-1 flex items-center justify-between">
-              <span>3-Leg Core Fair:</span>
+              <span>3-Leg Fair_Adj:</span>
               <span className="font-extrabold">
-                {combo_basket.core_3leg.combined_fair_prob_pct}% ({combo_basket.core_3leg.combined_fair_cents}¢ ·{' '}
-                {combo_basket.core_3leg.breakeven_decimal_odds}x)
+                {combo_basket.core_3leg.combined_fair_prob_pct}% ({combo_basket.core_3leg.combined_fair_cents}¢
+                {combo_basket.core_3leg.combined_kalshi_cents != null
+                  ? ` vs Kalshi ${combo_basket.core_3leg.combined_kalshi_cents}¢`
+                  : ` · ${combo_basket.core_3leg.breakeven_decimal_odds}x`}
+                )
               </span>
             </div>
           )}
@@ -582,12 +825,14 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
             </span>
           </div>
           <div className="text-[10px] text-slate-600 font-semibold">
-            واگرا (<b className="font-mono">Form ≠ Astro</b>) اما قدرت فرم در <b className="font-mono">Tier 1 ★</b> است؛ فقط مستقیم تیم فرم در قیمت مناسب.
+            واگرا (<b className="font-mono">Form ≠ Astro</b>) در <b className="font-mono">Tier 1 ★</b>؛ در صورت{' '}
+            <b className="font-mono">READY</b> و <b className="font-mono">Kalshi ≤ Fair_Adj</b> به{' '}
+            <b className="font-mono">ANCHOR_H ★</b> ارتقا می‌یابد.
           </div>
 
           {tier_h_basket.count === 0 ? (
             <div className="rounded-lg border border-dashed border-violet-200 bg-white/80 p-2 text-[11px] text-slate-500">
-              امشب مسابقه غول فرم واگرا (TIER_H) وجود ندارد.
+              امشب مسابقه TIER_H خارج از سبد کمبو وجود ندارد.
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -603,13 +848,15 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
                     </span>
                     <div className="flex items-center gap-1 font-mono text-[10px]" dir="ltr">
                       <span className="font-extrabold text-violet-900">
-                        {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} ({g.fair_cents}¢)
+                        {g.action_tier?.recommended_team_tricode || g.predicted_team_tricode} (
+                        {g.fair_adj_cents ?? g.fair_cents}¢)
                       </span>
                       <span className="rounded bg-rose-100 border border-rose-300 text-rose-900 px-1 font-sans font-extrabold">
                         معکوس ممنوع
                       </span>
                     </div>
                   </div>
+                  {renderKalshiMarketStrip(g, true)}
                   {g.live_injury && (
                     <div className="pt-0.5 border-t border-violet-100">
                       {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
@@ -690,6 +937,7 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
                         Max Buy ≤ {at?.max_buy_cents}¢
                       </span>
                     </div>
+                    {renderKalshiMarketStrip(g, true)}
                     {g.live_injury && (
                       <div className="pt-0.5 border-t border-amber-100">
                         {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
@@ -707,7 +955,7 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
         </div>
       </div>
 
-      {/* Card 4: Dead Zone / Skip in Kalshi (TIER_X) */}
+      {/* Card 4: Dead Zone / Skip / Held Gate in Kalshi (TIER_X) */}
       <div
         data-testid="op-card-tier-x"
         className="rounded-xl border-2 border-slate-300 bg-gradient-to-br from-slate-100/90 via-white to-slate-50 p-3 flex flex-col justify-between gap-2 shadow-2xs"
@@ -716,19 +964,19 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
           <div className="flex items-center justify-between gap-1.5">
             <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1">
               <Ban className="h-3.5 w-3.5 text-slate-600 shrink-0" />
-              <span>منطقه پرهیز (TIER_X)</span>
+              <span>پرهیز / انتظار گیت (TIER_X)</span>
             </span>
             <span className="rounded bg-slate-700 text-white font-mono text-[10px] font-extrabold px-1.5 py-0.5 ltr-num">
-              Skip: {tier_x_basket.count}
+              Skip/Hold: {tier_x_basket.count}
             </span>
           </div>
           <div className="text-[10px] text-slate-600 font-semibold">
-            پیش‌بینی آماری ۱۰۰٪ پوشش مدل حفظ می‌شود، اما در Kalshi پرهیز از ورود توصیه می‌شود.
+            پیش‌بینی آماری ۱۰۰٪ پوشش مدل حفظ می‌شود، اما در Kalshi وارد کمبوی خودکار نمی‌شود.
           </div>
 
           {tier_x_basket.count === 0 ? (
             <div className="rounded-lg border border-dashed border-slate-200 bg-white/80 p-2 text-[11px] text-slate-500">
-              امشب هیچ مسابقه‌ای در منطقه مرده TIER_X نیست.
+              امشب هیچ مسابقه‌ای در منطقه پرهیز TIER_X نیست.
             </div>
           ) : (
             <div className="space-y-1.5">
@@ -742,10 +990,13 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
                     <span dir="ltr" className="font-mono font-bold text-slate-800">
                       {g.matchup}
                     </span>
-                    <span className="text-[10px] text-slate-500 font-semibold truncate max-w-[155px]">
-                      Skip · مدل: {g.predicted_team_tricode} ({g.tier_short_fa})
+                    <span className="text-[10px] text-slate-500 font-semibold truncate max-w-[165px]">
+                      {g.combo_hold_reason_fa
+                        ? g.combo_hold_reason_fa
+                        : `Skip · مدل: ${g.predicted_team_tricode} (${g.tier_short_fa})`}
                     </span>
                   </div>
+                  {renderKalshiMarketStrip(g, true)}
                   {g.live_injury && (
                     <div className="pt-0.5 border-t border-slate-100">
                       {renderComboSafetyGateBadge(g.live_injury.combo_safety_gate, true)}
@@ -758,7 +1009,7 @@ export const SlateOperationalFourCards: React.FC<FourCardsProps> = ({
           )}
         </div>
         <div className="pt-1 border-t border-slate-200 text-[10px] text-slate-600 font-semibold">
-          حذف تله‌های UP≥70%، بازی‌های نزدیک Tier 3 و واگراهای ۲/۳ پرنویز.
+          حذف تله‌های UP≥70%، شکاف منفی بازار (&gt;12¢)، بازی‌های Tier 3 و GTD باز.
         </div>
       </div>
     </div>

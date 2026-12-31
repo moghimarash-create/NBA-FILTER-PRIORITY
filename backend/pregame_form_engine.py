@@ -23,12 +23,13 @@ from __future__ import annotations
 import collections
 import datetime
 import hashlib
+import itertools
 import json
 import math
 import threading
 import time
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .asset_config import (
     DATASET_MODE_SPECS,
@@ -984,56 +985,345 @@ def _summarize_action_tiers_for_positions(
     }
 
 
+def _summarize_combo_ticket_legs(
+    chosen_games: Sequence[Dict[str, Any]],
+    *,
+    combo_id: Optional[str] = None,
+    title_fa: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compute multiplied `Fair_Adj % / ¢`, live Kalshi implied `¢`, and `Edge ¢` for a multi-leg combo."""
+    comb_fair_p = 1.0
+    comb_kalshi_p = 1.0
+    all_have_kalshi = True
+    legs_out: List[Dict[str, Any]] = []
+
+    for g in chosen_games:
+        eff_prob = float(
+            g.get("fair_adj_prob_pct")
+            if g.get("fair_adj_prob_pct") is not None
+            else (g.get("fair_prob_pct") or 50.0)
+        )
+        eff_cents = int(
+            g.get("fair_adj_cents")
+            if g.get("fair_adj_cents") is not None
+            else (g.get("fair_cents") or 50)
+        )
+        comb_fair_p *= max(0.01, min(0.99, eff_prob / 100.0))
+
+        km = g.get("kalshi_market") or {}
+        k_cents = km.get("kalshi_live_cents") if km.get("available") else None
+        if k_cents is not None:
+            comb_kalshi_p *= max(0.01, min(0.99, float(k_cents) / 100.0))
+        else:
+            all_have_kalshi = False
+
+        at = g.get("action_tier") or {}
+        legs_out.append(
+            {
+                "game_id": g["game_id"],
+                "matchup": g["matchup"],
+                "recommended_team_tricode": at.get("recommended_team_tricode") or g.get("predicted_team_tricode"),
+                "predicted_dir": g["predicted_dir"],
+                "combo_leg_role": g.get("combo_leg_role") or at.get("action_tier_key"),
+                "fair_prob_pct": eff_prob,
+                "fair_cents": eff_cents,
+                "base_fair_cents": g.get("fair_cents"),
+                "kalshi_live_cents": int(k_cents) if k_cents is not None else None,
+                "edge_cents": km.get("edge_cents") if km.get("available") else None,
+            }
+        )
+
+    comb_pct = round(comb_fair_p * 100.0, 2)
+    comb_cents = max(1, min(99, int(round(comb_fair_p * 100.0))))
+    comb_kalshi_cents = (
+        max(1, min(99, int(round(comb_kalshi_p * 100.0))))
+        if (all_have_kalshi and chosen_games)
+        else None
+    )
+    comb_edge_cents = (comb_cents - comb_kalshi_cents) if comb_kalshi_cents is not None else None
+
+    out: Dict[str, Any] = {
+        "leg_count": len(chosen_games),
+        "legs": legs_out,
+        "combined_fair_prob_pct": comb_pct,
+        "combined_fair_cents": comb_cents,
+        "combined_kalshi_cents": comb_kalshi_cents,
+        "combined_edge_cents": comb_edge_cents,
+        "breakeven_decimal_odds": round(1.0 / comb_fair_p, 2) if comb_fair_p > 0 else None,
+    }
+    if combo_id:
+        out["combo_id"] = combo_id
+    if title_fa:
+        out["title_fa"] = title_fa
+    return out
+
+
+def build_balanced_split_combos(
+    approved_legs: Sequence[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """
+    When 4 or 5 approved combo legs exist on a slate night, find the optimal balanced 2-combo
+    partition (`2+2` for 4 legs, `3+2` for 5 legs) minimizing `|P_adj(Combo_A) - P_adj(Combo_B)|`.
+    """
+    n_legs = len(approved_legs)
+    if n_legs not in (4, 5):
+        return None
+
+    ordered = sorted(
+        approved_legs,
+        key=lambda g: (
+            -float(g.get("fair_adj_prob_pct") if g.get("fair_adj_prob_pct") is not None else g.get("fair_prob_pct") or 50.0),
+            str(g.get("start_time_utc") or ""),
+            str(g.get("game_id") or ""),
+        ),
+    )
+
+    def _prob_of(idx_seq: Sequence[int]) -> float:
+        p = 1.0
+        for idx in idx_seq:
+            g = ordered[idx]
+            fp = float(g.get("fair_adj_prob_pct") if g.get("fair_adj_prob_pct") is not None else g.get("fair_prob_pct") or 50.0)
+            p *= max(0.01, min(0.99, fp / 100.0))
+        return p
+
+    size_a = 2 if n_legs == 4 else 3
+    best_pair: Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]] = None
+    best_gap = 999.0
+    all_idx = tuple(range(n_legs))
+
+    for comb_a in itertools.combinations(all_idx, size_a):
+        if n_legs == 4 and 0 not in comb_a:
+            continue
+        comb_b = tuple(i for i in all_idx if i not in comb_a)
+        gap = abs(_prob_of(comb_a) - _prob_of(comb_b))
+        if gap < best_gap - 1e-9:
+            best_gap = gap
+            best_pair = (comb_a, comb_b)
+
+    if best_pair is None:
+        return None
+
+    idxs_a, idxs_b = best_pair
+    mode_str = "2+2" if n_legs == 4 else "3+2"
+    combo_a = _summarize_combo_ticket_legs(
+        [ordered[i] for i in idxs_a],
+        combo_id="COMBO_A",
+        title_fa=f"کمبوی مستقل A ({len(idxs_a)} پایه)",
+    )
+    combo_b = _summarize_combo_ticket_legs(
+        [ordered[i] for i in idxs_b],
+        combo_id="COMBO_B",
+        title_fa=f"کمبوی مستقل B ({len(idxs_b)} پایه)",
+    )
+    return {
+        "mode": mode_str,
+        "total_legs": n_legs,
+        "prob_gap_pct": round(abs(combo_a["combined_fair_prob_pct"] - combo_b["combined_fair_prob_pct"]), 2),
+        "title_fa": f"چیدمان پیشنهادی ۲ کمبوی متوازن مستقل ({mode_str})",
+        "combos": [combo_a, combo_b],
+    }
+
+
 def build_slate_operational_baskets(
     slate_date: Optional[str],
     slate_cards: Sequence[Dict[str, Any]],
     tier_u_guard: Dict[str, Any],
 ) -> Dict[str, Any]:
     """
-    Section 3.1: Group a night's games (e.g. tonight `2026-12-30`) into 4 scannable operational cards:
-      1. `combo_basket`: `COMBO_CORE ★` + `COMBO_PLUS` + single-game `Fair ¢` + 2-leg/3-leg Core multiplied fair value
-      2. `tier_h_basket`: `TIER_H` (Heavy Form Favorite — Contrarian Forbidden!)
+    Group a night's games into 4 mutually exclusive operational cards (`partition_sum_check == total_games`):
+      1. `combo_basket`:
+         - `COMBO_CORE ★`: Aligned `Tier 1 ★` (`READY` without `FRESH_STAR_OUT`, no `Market Sanity Veto`, `Kalshi <= Fair_Adj ¢`)
+         - `ANCHOR_H ★` (`T1`): `TIER_H` (`Form != Astro`, `Tier 1 ★ >= 74.32%`, `READY` without `FRESH_STAR_OUT`,
+           no `Market Sanity Veto`, `Kalshi Live ¢ <= Fair_Adj ¢`)
+         - `VALUE_PLUS ★` (`T2`): `Tier 2` with `Fair_Adj >= 68.0%`, `READY` without `FRESH_STAR_OUT`,
+           astro `3/3 ★` NOT opposing selected direction, no `Market Sanity Veto`, and `Kalshi Live ¢ <= Fair_Adj ¢ - 4¢`
+         - `COMBO_PLUS`: Aligned `Tier 2` when `Kalshi <= Fair_Adj ¢ - 4¢` (or offline unpriced preview)
+         - `split_combos`: Balanced `2+2` or `3+2` independent split layout when 4 or 5 approved legs exist.
+      2. `tier_h_basket`: `TIER_H` games not promoted to `ANCHOR_H ★` (Contrarian Forbidden!)
       3. `tier_u_basket`: `TIER_U ★` (Contrarian Astrological Underdog Hunt — if Train guard passed)
-      4. `tier_x_basket`: `TIER_X` (Dead Zone / Skip in Kalshi)
+      4. `tier_x_basket`: `TIER_X` + held/vetoed candidates excluded from automated combo entry.
     """
-    core_games = sorted(
-        [g for g in slate_cards if g.get("action_tier", {}).get("action_tier_key") == "COMBO_CORE"],
-        key=lambda g: (-float(g.get("fair_prob_pct") or 50.0), g.get("start_time_utc") or ""),
-    )
-    plus_games = sorted(
-        [g for g in slate_cards if g.get("action_tier", {}).get("action_tier_key") == "COMBO_PLUS"],
-        key=lambda g: (-float(g.get("fair_prob_pct") or 50.0), g.get("start_time_utc") or ""),
-    )
-    tier_h_games = [g for g in slate_cards if g.get("action_tier", {}).get("action_tier_key") == "TIER_H"]
-    tier_u_games = [g for g in slate_cards if g.get("action_tier", {}).get("action_tier_key") == "TIER_U"]
-    tier_x_games = [g for g in slate_cards if g.get("action_tier", {}).get("action_tier_key") == "TIER_X"]
+    core_games: List[Dict[str, Any]] = []
+    plus_games: List[Dict[str, Any]] = []
+    tier_h_games: List[Dict[str, Any]] = []
+    tier_u_games: List[Dict[str, Any]] = []
+    tier_x_games: List[Dict[str, Any]] = []
+    held_or_vetoed_games: List[Dict[str, Any]] = []
 
-    def _build_core_multi(leg_n: int) -> Optional[Dict[str, Any]]:
-        if len(core_games) < leg_n:
+    anchor_h_count = 0
+    value_plus_count = 0
+
+    for g in slate_cards:
+        at = g.get("action_tier") or {}
+        at_key = str(at.get("action_tier_key") or "TIER_X")
+        is_pending = g.get("actual_dir") == "PENDING"
+
+        # Historical settled games preserve base 5-tier grouping with zero alteration
+        if not is_pending:
+            if at_key == "COMBO_CORE":
+                g["combo_leg_role"] = "COMBO_CORE"
+                core_games.append(g)
+            elif at_key == "COMBO_PLUS":
+                g["combo_leg_role"] = "COMBO_PLUS"
+                plus_games.append(g)
+            elif at_key == "TIER_H":
+                g["combo_leg_role"] = None
+                tier_h_games.append(g)
+            elif at_key == "TIER_U":
+                g["combo_leg_role"] = None
+                tier_u_games.append(g)
+            else:
+                g["combo_leg_role"] = None
+                tier_x_games.append(g)
+            continue
+
+        tier_key = str(g.get("tier_key") or "TIER_3")
+        pred_dir = str(g.get("predicted_dir") or "UP")
+        ast = g.get("astro_twins") or {}
+        pure_astro_dir = str(ast.get("astro_predicted_dir") or pred_dir)
+        ast_is_3of3 = bool(ast.get("is_3of3"))
+
+        fair_adj_prob = float(
+            g.get("fair_adj_prob_pct")
+            if g.get("fair_adj_prob_pct") is not None
+            else (g.get("fair_prob_pct") or 50.0)
+        )
+        fair_adj_cents = int(
+            g.get("fair_adj_cents")
+            if g.get("fair_adj_cents") is not None
+            else (g.get("fair_cents") or 50)
+        )
+
+        km = g.get("kalshi_market") or {}
+        has_kalshi_price = bool(km.get("available") and km.get("kalshi_live_cents") is not None)
+        kalshi_cents: Optional[int] = int(km["kalshi_live_cents"]) if has_kalshi_price else None
+        market_veto = bool(km.get("market_sanity_veto"))
+
+        inj = g.get("live_injury")
+        has_live_injury = isinstance(inj, Mapping) and isinstance(inj.get("combo_safety_gate"), Mapping)
+        if has_live_injury:
+            gate_obj = inj["combo_safety_gate"]
+            gate_status = str(gate_obj.get("gate_status") or "READY")
+            sel_fresh_15g = list(gate_obj.get("selected_team_fresh_star_outs_15g") or [])
+            injury_clean_ready = (gate_status == "READY") and (len(sel_fresh_15g) == 0)
+        else:
+            gate_status = None
+            sel_fresh_15g = []
+            injury_clean_ready = True
+
+        combo_role: Optional[str] = None
+        hold_reason_fa: Optional[str] = None
+
+        if market_veto:
+            hold_reason_fa = str(
+                km.get("veto_badge_fa")
+                or f"⚠️ شکاف منفی بازار (Market Sanity Veto: {kalshi_cents}¢ در برابر Fair پایه {g.get('fair_cents')}¢)"
+            )
+        elif not injury_clean_ready:
+            if sel_fresh_15g:
+                hold_reason_fa = f"🚨 غیبت تازه ستاره تیم منتخب ({'، '.join(sel_fresh_15g)} · FRESH_STAR_OUT)"
+            elif gate_status == "STAR_OUT_ALERT":
+                hold_reason_fa = "🚨 هشدار غیبت تازه ستاره (نیازمند همگام‌سازی شیت)"
+            else:
+                hold_reason_fa = "⏳ در انتظار تعیین تکلیف GTD / ثبت گزارش رسمی مصدومان"
+        else:
+            # T1: TIER_H -> ANCHOR_H ★ (clean READY without FRESH_STAR_OUT + Kalshi Live ¢ <= Fair_Adj ¢)
+            if at_key == "COMBO_CORE":
+                if kalshi_cents is None or kalshi_cents <= fair_adj_cents:
+                    combo_role = "COMBO_CORE"
+                else:
+                    hold_reason_fa = f"قیمت زنده Kalshi ({kalshi_cents}¢) بالاتر از سقف Fair_Adj ({fair_adj_cents}¢)"
+            elif at_key == "TIER_H":
+                if kalshi_cents is not None and kalshi_cents <= fair_adj_cents:
+                    combo_role = "ANCHOR_H"
+                elif kalshi_cents is not None:
+                    hold_reason_fa = f"TIER_H خارج از سقف ورود کمبو ({kalshi_cents}¢ > Fair_Adj {fair_adj_cents}¢)"
+            # T2: VALUE_PLUS ★ (Tier 2, Fair_Adj >= 68.0%, READY, no opposing 3/3 ★ astro, Kalshi <= Fair_Adj - 4¢)
+            elif (
+                tier_key == "TIER_2"
+                and fair_adj_prob >= 68.0
+                and not (ast_is_3of3 and pure_astro_dir != pred_dir)
+                and kalshi_cents is not None
+                and kalshi_cents <= (fair_adj_cents - 4)
+            ):
+                combo_role = "VALUE_PLUS"
+            elif at_key == "COMBO_PLUS":
+                if kalshi_cents is None or kalshi_cents <= (fair_adj_cents - 4):
+                    combo_role = "COMBO_PLUS"
+                else:
+                    hold_reason_fa = (
+                        f"قیمت زنده Kalshi ({kalshi_cents}¢) بالاتر از سقف ارزش‌محور ({fair_adj_cents - 4}¢ = Fair_Adj−4¢)"
+                    )
+
+        g["combo_leg_role"] = combo_role
+        g["combo_hold_reason_fa"] = hold_reason_fa
+
+        if combo_role in ("COMBO_CORE", "ANCHOR_H"):
+            if combo_role == "ANCHOR_H":
+                anchor_h_count += 1
+            core_games.append(g)
+        elif combo_role in ("VALUE_PLUS", "COMBO_PLUS"):
+            if combo_role == "VALUE_PLUS":
+                value_plus_count += 1
+            plus_games.append(g)
+        elif at_key == "TIER_H":
+            tier_h_games.append(g)
+            if hold_reason_fa:
+                held_or_vetoed_games.append(
+                    {
+                        "game_id": g["game_id"],
+                        "matchup": g["matchup"],
+                        "recommended_team_tricode": at.get("recommended_team_tricode") or g.get("predicted_team_tricode"),
+                        "base_action_tier": at_key,
+                        "reason_fa": hold_reason_fa,
+                        "market_sanity_veto": market_veto,
+                    }
+                )
+        elif at_key == "TIER_U":
+            tier_u_games.append(g)
+        else:
+            tier_x_games.append(g)
+            if at_key in ("COMBO_CORE", "COMBO_PLUS") or market_veto:
+                held_or_vetoed_games.append(
+                    {
+                        "game_id": g["game_id"],
+                        "matchup": g["matchup"],
+                        "recommended_team_tricode": at.get("recommended_team_tricode") or g.get("predicted_team_tricode"),
+                        "base_action_tier": at_key,
+                        "reason_fa": hold_reason_fa or "خارج از شرایط ورود کمبو",
+                        "market_sanity_veto": market_veto,
+                    }
+                )
+
+    def _sort_key(card: Dict[str, Any]) -> Tuple[int, float, str]:
+        role = str(card.get("combo_leg_role") or "")
+        role_rank = {"COMBO_CORE": 0, "ANCHOR_H": 1, "VALUE_PLUS": 2, "COMBO_PLUS": 3}.get(role, 9)
+        fp = float(
+            card.get("fair_adj_prob_pct")
+            if card.get("fair_adj_prob_pct") is not None
+            else (card.get("fair_prob_pct") or 50.0)
+        )
+        return (role_rank, -fp, str(card.get("start_time_utc") or ""))
+
+    core_games.sort(key=_sort_key)
+    plus_games.sort(key=_sort_key)
+    approved_all = sorted(
+        core_games + plus_games,
+        key=lambda c: (
+            -float(c.get("fair_adj_prob_pct") if c.get("fair_adj_prob_pct") is not None else c.get("fair_prob_pct") or 50.0),
+            str(c.get("start_time_utc") or ""),
+            str(c.get("game_id") or ""),
+        ),
+    )
+
+    def _build_multi_ticket(leg_n: int) -> Optional[Dict[str, Any]]:
+        # Prioritize Tier-1 anchors (`COMBO_CORE ★` + `ANCHOR_H ★`), topping up with `VALUE_PLUS ★` / `COMBO_PLUS`
+        pool = list(core_games) + list(plus_games)
+        if len(pool) < leg_n:
             return None
-        chosen = core_games[:leg_n]
-        comb_p = 1.0
-        for g in chosen:
-            comb_p *= max(0.01, min(0.99, float(g["fair_prob_pct"]) / 100.0))
-        comb_pct = round(comb_p * 100.0, 2)
-        comb_cents = max(1, min(99, int(round(comb_p * 100.0))))
-        return {
-            "leg_count": leg_n,
-            "legs": [
-                {
-                    "game_id": g["game_id"],
-                    "matchup": g["matchup"],
-                    "recommended_team_tricode": g["action_tier"]["recommended_team_tricode"],
-                    "predicted_dir": g["predicted_dir"],
-                    "fair_prob_pct": g["fair_prob_pct"],
-                    "fair_cents": g["fair_cents"],
-                }
-                for g in chosen
-            ],
-            "combined_fair_prob_pct": comb_pct,
-            "combined_fair_cents": comb_cents,
-            "breakeven_decimal_odds": round(1.0 / comb_p, 2) if comb_p > 0 else None,
-        }
+        return _summarize_combo_ticket_legs(pool[:leg_n])
+
+    split_combos = build_balanced_split_combos(approved_all)
 
     return {
         "slate_date": slate_date,
@@ -1042,19 +1332,23 @@ def build_slate_operational_baskets(
             len(core_games) + len(plus_games) + len(tier_h_games) + len(tier_u_games) + len(tier_x_games)
         ),
         "combo_basket": {
-            "title_fa": "۱. سبد کمبوی امشب (COMBO_CORE ★ + COMBO_PLUS)",
-            "subtitle_fa": "هسته اصلی تا سقف Fair ¢ · مکمل فقط ≥ ۴¢ ارزان‌تر از Fair ¢",
+            "title_fa": "۱. سبد کمبوی امشب (CORE ★ + ANCHOR_H ★ + VALUE_PLUS ★)",
+            "subtitle_fa": "پایه‌های تاییدشده READY: هسته/ANCHOR_H ≤ Fair_Adj ¢ · مکمل VALUE_PLUS ≥ ۶۸٪ و ≤ Fair_Adj−4¢",
             "core_count": len(core_games),
             "plus_count": len(plus_games),
+            "anchor_h_count": anchor_h_count,
+            "value_plus_count": value_plus_count,
             "total_count": len(core_games) + len(plus_games),
             "core_games": core_games,
             "plus_games": plus_games,
-            "core_2leg": _build_core_multi(2),
-            "core_3leg": _build_core_multi(3),
+            "core_2leg": _build_multi_ticket(2),
+            "core_3leg": _build_multi_ticket(3),
+            "split_combos": split_combos,
+            "held_or_vetoed_games": held_or_vetoed_games,
         },
         "tier_h_basket": {
             "title_fa": "۲. تک‌بازی غول فرم (TIER_H — معکوس ممنوع!)",
-            "subtitle_fa": "واگرا با برتری سنگین فرم در Tier 1 ★ · فقط مستقیم در قیمت مناسب",
+            "subtitle_fa": "واگرا با برتری سنگین فرم در Tier 1 ★ (در صورت READY و Kalshi ≤ Fair_Adj به ANCHOR_H ★ ارتقا می‌یابد)",
             "count": len(tier_h_games),
             "games": tier_h_games,
         },
@@ -1068,8 +1362,8 @@ def build_slate_operational_baskets(
             "games": tier_u_games,
         },
         "tier_x_basket": {
-            "title_fa": "۴. منطقه پرهیز (TIER_X — عدم ورود در Kalshi)",
-            "subtitle_fa": "بازی‌های نزدیک Tier 3، تله‌های UP≥70% و واگراهای پرنویز (Skip)",
+            "title_fa": "۴. منطقه پرهیز و انتظار گیت (TIER_X / Veto / Hold)",
+            "subtitle_fa": "بازی‌های نزدیک Tier 3، تله‌های UP≥70%، شکاف منفی بازار (>12¢) و کاندیداهای در انتظار GTD",
             "count": len(tier_x_games),
             "games": tier_x_games,
         },

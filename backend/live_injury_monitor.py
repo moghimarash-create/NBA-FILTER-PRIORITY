@@ -32,6 +32,7 @@ import concurrent.futures
 import datetime
 import io
 import json
+import math
 import os
 import re
 import tempfile
@@ -52,6 +53,7 @@ from .asset_config import (
     mode_to_profile_id,
     normalize_dataset_mode,
 )
+from .kalshi_live_prices import evaluate_game_kalshi_market_gate
 from .nba_arenas_config import list_all_30_teams_audit
 from .nba_astro_builder import NBA_CDN_HEADERS
 from .storage import StorageManager
@@ -67,11 +69,21 @@ STANDARD_POLL_INTERVAL_SEC: int = 1800  # 30 minutes otherwise
 SMART_CACHE_TTL_FAST_SEC: int = 240     # 4 minutes TTL inside pre-game window
 SMART_CACHE_TTL_STD_SEC: int = 900      # 15 minutes TTL outside pre-game window
 PDF_CACHE_TTL_SEC: int = 240            # 4 minutes TTL for latest hourly NBA PDF
+RECENT15_CACHE_TTL_SEC: float = 21600.0 # 6 hours TTL for recent 15 completed team games & gamelogs
+
+# T3a: Pre-game fresh star injury logit adjustment & >5 consecutive missed games long-term threshold
+FRESH_STAR_LOGIT_DELTA: float = 0.28
+LONG_TERM_OUT_THRESHOLD_GAMES: int = 5  # Strictly > 5 consecutive missed games => LONG_TERM_OUT
 
 CDN_BOXSCORE_URL_TMPL = "https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json"
 NBA_PDF_BASE_URL = "https://ak-static.cms.nba.com/referee/injury"
 ESPN_INJURIES_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
 ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+ESPN_TEAM_SCHEDULE_URL_TMPL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{slug}/schedule"
+ESPN_TEAM_ROSTER_URL_TMPL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{slug}/roster"
+ESPN_ATHLETE_GAMELOG_URL_TMPL = (
+    "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/gamelog"
+)
 
 ESPN_HEADERS: Dict[str, str] = {
     "User-Agent": NBA_CDN_HEADERS["User-Agent"],
@@ -97,6 +109,15 @@ ESPN_TRICODE_ALIASES: Dict[str, str] = {
     "BK": "BKN",
     "CHA": "CHA",
     "CHO": "CHA",
+}
+
+ESPN_TRICODE_TO_SLUG: Dict[str, str] = {
+    "ATL": "atl", "BOS": "bos", "BKN": "bkn", "CHA": "cha", "CHI": "chi",
+    "CLE": "cle", "DAL": "dal", "DEN": "den", "DET": "det", "GSW": "gs",
+    "HOU": "hou", "IND": "ind", "LAC": "lac", "LAL": "lal", "MEM": "mem",
+    "MIA": "mia", "MIL": "mil", "MIN": "min", "NOP": "no", "NYK": "ny",
+    "OKC": "okc", "ORL": "orl", "PHI": "phi", "PHX": "phx", "POR": "por",
+    "SAC": "sac", "SAS": "sa", "TOR": "tor", "UTA": "utah", "WAS": "wsh",
 }
 
 # Build locked 30-team lookup maps (`full_name -> tricode`, token sequences for PDF parsing)
@@ -653,10 +674,19 @@ def parse_espn_injuries_payload(payload: Mapping[str, Any]) -> Dict[str, List[Di
                 else ("Probable" if status_code == "PROBABLE" else (raw_status or status_code))
             )
             two_way = is_two_way_or_gleague_text(f"{short_c} {long_c} {reason_short}")
+            aid = str(ath.get("id") or "").strip()
+            if not aid:
+                for lk in ath.get("links") or []:
+                    if isinstance(lk, Mapping):
+                        m_aid = re.search(r"/id/(\d+)", str(lk.get("href") or ""))
+                        if m_aid:
+                            aid = m_aid.group(1)
+                            break
             by_team.setdefault(tri, []).append(
                 {
                     "player_name": nm,
                     "player_key": normalize_player_key(nm),
+                    "athlete_id": aid or None,
                     "team_tricode": tri,
                     "position": pos_abbr,
                     "status_code": status_code,
@@ -724,6 +754,191 @@ def parse_espn_scoreboard_payload(payload: Mapping[str, Any]) -> Dict[str, Dict[
 
 
 # ---------------------------------------------------------------------------
+# T3a Helpers: 15-Game Participation (`FRESH_STAR_OUT` vs `LONG_TERM_OUT`) & `Injury-Adjusted Fair ¢`
+# ---------------------------------------------------------------------------
+def _default_participation_http_fetcher(
+    url: str,
+    headers: Mapping[str, str],
+    timeout_sec: float = HTTP_TIMEOUT_SEC,
+) -> RawHttpResponse:
+    """Fast 5-second HTTP GET preferring `httpx` (reliable concurrent DNS) with `curl_cffi` fallback."""
+    try:
+        with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+            resp = client.get(url, headers=dict(headers))
+            return int(resp.status_code), bytes(resp.content), None
+    except Exception as httpx_exc:
+        err_primary = f"{type(httpx_exc).__name__}: {httpx_exc}"
+
+    try:
+        from curl_cffi import requests as creq
+
+        with creq.Session(impersonate="chrome") as sess:
+            resp = sess.get(url, headers=dict(headers), timeout=timeout_sec)
+            return int(resp.status_code), bytes(resp.content), None
+    except Exception:
+        return 0, b"", err_primary
+
+
+def parse_espn_team_recent15_completed(payload: Mapping[str, Any]) -> List[Tuple[str, str]]:
+    """
+    Extract chronological last 15 completed regular-season/playoff games `[(event_id, date_iso), ...]`
+    from `site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{slug}/schedule`.
+    """
+    completed: List[Tuple[str, str]] = []
+    for ev in payload.get("events") or []:
+        if not isinstance(ev, Mapping):
+            continue
+        eid = str(ev.get("id") or "").strip()
+        if not eid:
+            continue
+        s_type = (ev.get("seasonType") or {}).get("type")
+        if s_type is not None and int(s_type) == 1:  # Skip preseason games
+            continue
+        comps = ev.get("competitions") or []
+        c0 = comps[0] if (comps and isinstance(comps[0], Mapping)) else {}
+        is_done = bool((((c0.get("status") or {}).get("type") or {}).get("completed")))
+        if not is_done:
+            continue
+        dt_iso = str(ev.get("date") or "")[:10]
+        completed.append((eid, dt_iso))
+    completed.sort(key=lambda pair: (pair[1], pair[0]))
+    return completed[-15:]
+
+
+def parse_espn_team_roster_ids(payload: Mapping[str, Any]) -> Dict[str, str]:
+    """Extract `{player_key: athlete_id}` from ESPN team roster endpoint."""
+    out: Dict[str, str] = {}
+    for ath in payload.get("athletes") or []:
+        if not isinstance(ath, Mapping):
+            continue
+        aid = str(ath.get("id") or "").strip()
+        nm = str(ath.get("displayName") or ath.get("fullName") or "").strip()
+        if aid and nm:
+            pk = normalize_player_key(nm)
+            if pk:
+                out[pk] = aid
+    return out
+
+
+def parse_espn_athlete_gamelog_played(payload: Mapping[str, Any]) -> Tuple[Set[str], Optional[str]]:
+    """
+    Extract `(played_event_ids, last_played_date_iso)` from ESPN athlete gamelog endpoint.
+    Only counts games where the athlete recorded an actual appearance (`stats` list non-empty).
+    """
+    played_eids: Set[str] = set()
+    for st in payload.get("seasonTypes") or []:
+        if not isinstance(st, Mapping):
+            continue
+        for cat in st.get("categories") or []:
+            if not isinstance(cat, Mapping):
+                continue
+            for ev_stat in cat.get("events") or []:
+                if not isinstance(ev_stat, Mapping):
+                    continue
+                eid = str(ev_stat.get("eventId") or "").strip()
+                stats = ev_stat.get("stats") or []
+                if eid and stats:
+                    played_eids.add(eid)
+
+    events_meta = payload.get("events") or {}
+    played_dates: List[str] = []
+    if isinstance(events_meta, Mapping):
+        for eid in played_eids:
+            ev_obj = events_meta.get(eid)
+            if isinstance(ev_obj, Mapping):
+                gd = str(ev_obj.get("gameDate") or "")[:10]
+                if len(gd) == 10:
+                    played_dates.append(gd)
+    last_played_dt = max(played_dates) if played_dates else None
+    return played_eids, last_played_dt
+
+
+def count_consecutive_missed_games(
+    last15_team_games: Sequence[Tuple[str, str]],
+    played_event_ids: Set[str],
+    last_played_date: Optional[str] = None,
+) -> Tuple[int, int]:
+    """
+    Count `(consecutive_missed_games, played_in_last_15)` walking backwards from the team's most
+    recent completed game across up to 15 games. Also respects `last_played_date >= g_date` so
+    mid-season traded stars who played recently for their prior team are not misclassified as long-term out.
+    """
+    if not last15_team_games:
+        return 0, 0
+    consec_missed = 0
+    for eid, g_date in reversed(last15_team_games):
+        if eid in played_event_ids:
+            break
+        if last_played_date and g_date and last_played_date >= g_date:
+            break
+        consec_missed += 1
+    played_15 = sum(
+        1
+        for eid, g_date in last15_team_games
+        if (eid in played_event_ids)
+    )
+    return consec_missed, played_15
+
+
+def compute_pending_card_injury_adjusted_fair(
+    card: Dict[str, Any],
+    *,
+    home_fresh_star_outs: Sequence[str] = (),
+    away_fresh_star_outs: Sequence[str] = (),
+    home_long_term_star_outs: Sequence[str] = (),
+    away_long_term_star_outs: Sequence[str] = (),
+) -> None:
+    """
+    T3a: Compute `Injury-Adjusted Fair ¢` (`fair_adj_cents`, `fair_adj_prob_pct`) ONLY on `PENDING` cards
+    without mutating `model_prob_up_pct`, `fair_prob_pct`, `fair_cents`, `tier_key`, or historical stats:
+      - `-0.28` logit per `FRESH_STAR_OUT` on the team
+      - `+0.28` logit per `FRESH_STAR_OUT` on the opponent
+      - `0.00` logit for `LONG_TERM_OUT` (`> 5` consecutive missed games, already baked into Rolling-15 Form).
+    """
+    if not isinstance(card, dict) or card.get("actual_dir") != "PENDING":
+        return
+
+    base_p_up = max(1e-6, min(1.0 - 1e-6, float(card.get("model_prob_up_pct") or 50.0) / 100.0))
+    rec_dir = str(card.get("predicted_dir") or "UP")
+    n_home_fresh = len(home_fresh_star_outs)
+    n_away_fresh = len(away_fresh_star_outs)
+    delta_logit_up = round(
+        (-FRESH_STAR_LOGIT_DELTA * n_home_fresh) + (FRESH_STAR_LOGIT_DELTA * n_away_fresh),
+        4,
+    )
+
+    if n_home_fresh == 0 and n_away_fresh == 0:
+        p_up_adj = base_p_up
+        fair_adj_prob_pct = float(card.get("fair_prob_pct") or 50.0)
+        fair_adj_cents = int(card.get("fair_cents") or 50)
+        fair_adj_up_cents = int(card.get("fair_up_cents") or 50)
+        fair_adj_down_cents = int(card.get("fair_down_cents") or 50)
+    else:
+        z_base = math.log(base_p_up / (1.0 - base_p_up))
+        z_adj = max(-30.0, min(30.0, z_base + delta_logit_up))
+        p_up_adj = 1.0 / (1.0 + math.exp(-z_adj))
+        fair_side_adj = p_up_adj if rec_dir == "UP" else (1.0 - p_up_adj)
+        fair_adj_prob_pct = round(fair_side_adj * 100.0, 1)
+        fair_adj_cents = max(1, min(99, int(round(fair_side_adj * 100.0))))
+        fair_adj_up_cents = max(1, min(99, int(round(p_up_adj * 100.0))))
+        fair_adj_down_cents = 100 - fair_adj_up_cents
+
+    delta_selected = delta_logit_up if rec_dir == "UP" else -delta_logit_up
+    card["fair_adj_prob_up_pct"] = round(p_up_adj * 100.0, 2)
+    card["fair_adj_prob_pct"] = fair_adj_prob_pct
+    card["fair_adj_cents"] = fair_adj_cents
+    card["fair_adj_up_cents"] = fair_adj_up_cents
+    card["fair_adj_down_cents"] = fair_adj_down_cents
+    card["injury_logit_delta_up"] = delta_logit_up
+    card["injury_logit_delta_selected"] = round(delta_selected, 4)
+    card["has_injury_adjustment"] = bool(n_home_fresh > 0 or n_away_fresh > 0)
+    card["home_fresh_star_outs"] = list(home_fresh_star_outs)
+    card["away_fresh_star_outs"] = list(away_fresh_star_outs)
+    card["home_long_term_star_outs"] = list(home_long_term_star_outs)
+    card["away_long_term_star_outs"] = list(away_long_term_star_outs)
+
+
+# ---------------------------------------------------------------------------
 # Main Live Pre-Game Lineup & Injury Monitor Coordinator
 # ---------------------------------------------------------------------------
 class LiveInjuryMonitor:
@@ -738,21 +953,28 @@ class LiveInjuryMonitor:
         decision_coordinator: Any = None,
         smart_engine: Any = None,
         http_fetcher: Optional[HttpFetcherFn] = None,
+        participation_http_fetcher: Optional[HttpFetcherFn] = None,
         now_fn: Optional[Callable[[], datetime.datetime]] = None,
     ) -> None:
         self.storage = storage
         self.decision_coordinator = decision_coordinator
         self.smart_engine = smart_engine
         self.http_fetcher: HttpFetcherFn = http_fetcher or _default_http_fetcher
+        self._custom_participation_fetcher_injected = participation_http_fetcher is not None
+        self.participation_http_fetcher: HttpFetcherFn = (
+            participation_http_fetcher or _default_participation_http_fetcher
+        )
         self._now_fn: Callable[[], datetime.datetime] = now_fn or (
             lambda: datetime.datetime.now(datetime.timezone.utc)
         )
 
         self.cache_file = self.storage.data_dir / "live_injury_monitor_cache.json"
+        self.participation_cache_file = self.storage.data_dir / "recent15_participation_cache.json"
         self._lock = threading.RLock()
         self._memory_snapshot: Optional[Dict[str, Any]] = None
         self._last_refresh_monotonic: float = 0.0
         self._pdf_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._participation_cache: Dict[str, Any] = {"teams": {}, "rosters": {}, "athletes": {}}
 
         self._bg_task: Optional[asyncio.Task[None]] = None
         self._stop_event: Optional[asyncio.Event] = None
@@ -764,6 +986,24 @@ class LiveInjuryMonitor:
                     self._memory_snapshot = loaded
             except Exception:
                 self._memory_snapshot = None
+
+        if self.participation_cache_file.exists():
+            try:
+                loaded_p = json.loads(self.participation_cache_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_p, dict):
+                    self._participation_cache = {
+                        "teams": dict(loaded_p.get("teams") or {}),
+                        "rosters": dict(loaded_p.get("rosters") or {}),
+                        "athletes": dict(loaded_p.get("athletes") or {}),
+                    }
+            except Exception:
+                pass
+
+    def set_participation_http_fetcher(self, fetcher: Optional[HttpFetcherFn]) -> None:
+        with self._lock:
+            self._custom_participation_fetcher_injected = fetcher is not None
+            self.participation_http_fetcher = fetcher or _default_participation_http_fetcher
+            self._participation_cache = {"teams": {}, "rosters": {}, "athletes": {}}
 
     def _now_utc(self) -> datetime.datetime:
         dt_val = self._now_fn()
@@ -1082,6 +1322,209 @@ class LiveInjuryMonitor:
         }
         return injuries_by_team, leaders_by_team, meta
 
+    def _resolve_recent15_participation(
+        self,
+        *,
+        pending_games: Sequence[Mapping[str, Any]],
+        cdn_by_gid: Mapping[str, Mapping[str, Any]],
+        pdf_parsed: Mapping[str, Any],
+        espn_inj_by_team: Mapping[str, Sequence[Mapping[str, Any]]],
+        now_utc: datetime.datetime,
+    ) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """
+        Resolve `(consecutive_missed_games, played_in_last_15)` across each team's last 15 completed
+        games for all `OUT` / `DOUBTFUL` rotation players on monitored `PENDING` games.
+        Cached for 6 hours on `/app/data/recent15_participation_cache.json` and invalidated automatically
+        whenever a team completes a new game (`last_completed_event_id` changes).
+        """
+        if os.environ.get("PYTEST_CURRENT_TEST") and not self._custom_participation_fetcher_injected:
+            return {}
+
+        # Collect `(team_tricode, player_key) -> optional_athlete_id` for OUT / DOUBTFUL rotation players
+        candidates: Dict[Tuple[str, str], Optional[str]] = {}
+        active_teams: Set[str] = set()
+        for g in pending_games:
+            active_teams.add(str(g["away_tricode"]))
+            active_teams.add(str(g["home_tricode"]))
+            g_dt = str(g["date"])
+            gid = str(g["game_id"])
+
+            cdn_g = cdn_by_gid.get(gid) or {}
+            for side_k, tri in (("away", str(g["away_tricode"])), ("home", str(g["home_tricode"]))):
+                c_side = cdn_g.get(side_k) or {}
+                for p in c_side.get("players") or []:
+                    if p.get("status_code") in ("OUT", "DOUBTFUL") and not p.get("is_two_way_gleague"):
+                        pk = str(p.get("player_key") or "")
+                        if pk:
+                            candidates.setdefault((tri, pk), None)
+
+            for tri in (str(g["away_tricode"]), str(g["home_tricode"])):
+                for pdf_p in (pdf_parsed.get("by_date_team") or {}).get((g_dt, tri), []):
+                    if pdf_p.get("status_code") in ("OUT", "DOUBTFUL") and not pdf_p.get("is_two_way_gleague"):
+                        pk = str(pdf_p.get("player_key") or "")
+                        if pk:
+                            candidates.setdefault((tri, pk), None)
+
+        for tri in active_teams:
+            for espn_p in espn_inj_by_team.get(tri, []):
+                if espn_p.get("status_code") in ("OUT", "DOUBTFUL") and not espn_p.get("is_two_way_gleague"):
+                    pk = str(espn_p.get("player_key") or "")
+                    aid = str(espn_p.get("athlete_id") or "").strip() or None
+                    if pk:
+                        if aid or (tri, pk) not in candidates:
+                            candidates[(tri, pk)] = aid
+
+        if not candidates:
+            return {}
+
+        now_ts = now_utc.timestamp()
+        teams_cache: Dict[str, Any] = self._participation_cache.setdefault("teams", {})
+        rosters_cache: Dict[str, Any] = self._participation_cache.setdefault("rosters", {})
+        athletes_cache: Dict[str, Any] = self._participation_cache.setdefault("athletes", {})
+        cache_dirty = False
+
+        teams_needed = sorted({tri for (tri, _) in candidates.keys() if tri in ESPN_TRICODE_TO_SLUG})
+        teams_to_fetch = [
+            tri
+            for tri in teams_needed
+            if not (
+                isinstance(teams_cache.get(tri), Mapping)
+                and (now_ts - float(teams_cache[tri].get("ts") or 0.0)) < RECENT15_CACHE_TTL_SEC
+                and teams_cache[tri].get("last15")
+            )
+        ]
+
+        if teams_to_fetch:
+            def _fetch_team_sched(tri_code: str) -> Tuple[str, Optional[List[Tuple[str, str]]]]:
+                slug = ESPN_TRICODE_TO_SLUG[tri_code]
+                url = ESPN_TEAM_SCHEDULE_URL_TMPL.format(slug=slug)
+                st, raw, _ = self.participation_http_fetcher(url, ESPN_HEADERS, HTTP_TIMEOUT_SEC)
+                if st == 200 and raw:
+                    try:
+                        return tri_code, parse_espn_team_recent15_completed(json.loads(raw.decode("utf-8")))
+                    except Exception:
+                        return tri_code, None
+                return tri_code, None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(teams_to_fetch))) as pool:
+                for tri_code, last15 in pool.map(_fetch_team_sched, teams_to_fetch):
+                    if last15 is not None:
+                        teams_cache[tri_code] = {
+                            "ts": now_ts,
+                            "last15": [[eid, dt_s] for eid, dt_s in last15],
+                        }
+                        cache_dirty = True
+
+        # Resolve missing athlete_ids via cached ESPN team roster endpoint
+        teams_missing_aid = sorted(
+            {
+                tri
+                for (tri, _pk), aid in candidates.items()
+                if not aid and tri in ESPN_TRICODE_TO_SLUG
+            }
+        )
+        rosters_to_fetch = [
+            tri
+            for tri in teams_missing_aid
+            if not (
+                isinstance(rosters_cache.get(tri), Mapping)
+                and (now_ts - float(rosters_cache[tri].get("ts") or 0.0)) < RECENT15_CACHE_TTL_SEC
+                and rosters_cache[tri].get("ids")
+            )
+        ]
+        if rosters_to_fetch:
+            def _fetch_roster(tri_code: str) -> Tuple[str, Optional[Dict[str, str]]]:
+                slug = ESPN_TRICODE_TO_SLUG[tri_code]
+                url = ESPN_TEAM_ROSTER_URL_TMPL.format(slug=slug)
+                st, raw, _ = self.participation_http_fetcher(url, ESPN_HEADERS, HTTP_TIMEOUT_SEC)
+                if st == 200 and raw:
+                    try:
+                        return tri_code, parse_espn_team_roster_ids(json.loads(raw.decode("utf-8")))
+                    except Exception:
+                        return tri_code, None
+                return tri_code, None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(rosters_to_fetch))) as pool:
+                for tri_code, id_map in pool.map(_fetch_roster, rosters_to_fetch):
+                    if id_map is not None:
+                        rosters_cache[tri_code] = {"ts": now_ts, "ids": id_map}
+                        cache_dirty = True
+
+        for (tri, pk), aid in list(candidates.items()):
+            if not aid:
+                r_ids = (rosters_cache.get(tri) or {}).get("ids") or {}
+                if pk in r_ids:
+                    candidates[(tri, pk)] = str(r_ids[pk])
+
+        # Determine which athlete gamelogs need fetching
+        aids_to_fetch: Dict[str, str] = {}  # aid -> latest_team_eid
+        for (tri, pk), aid in candidates.items():
+            if not aid:
+                continue
+            t_last15 = (teams_cache.get(tri) or {}).get("last15") or []
+            if not t_last15:
+                continue
+            latest_eid = str(t_last15[-1][0])
+            cached_ath = athletes_cache.get(aid)
+            if (
+                isinstance(cached_ath, Mapping)
+                and (now_ts - float(cached_ath.get("ts") or 0.0)) < RECENT15_CACHE_TTL_SEC
+                and cached_ath.get("team_latest_eid") == latest_eid
+            ):
+                continue
+            aids_to_fetch[aid] = latest_eid
+
+        if aids_to_fetch:
+            def _fetch_gamelog(item: Tuple[str, str]) -> Tuple[str, str, Optional[Set[str]], Optional[str]]:
+                a_id, l_eid = item
+                url = ESPN_ATHLETE_GAMELOG_URL_TMPL.format(athlete_id=a_id)
+                st, raw, _ = self.participation_http_fetcher(url, ESPN_HEADERS, HTTP_TIMEOUT_SEC)
+                if st == 200 and raw:
+                    try:
+                        p_eids, l_dt = parse_espn_athlete_gamelog_played(json.loads(raw.decode("utf-8")))
+                        return a_id, l_eid, p_eids, l_dt
+                    except Exception:
+                        return a_id, l_eid, None, None
+                return a_id, l_eid, None, None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(aids_to_fetch))) as pool:
+                for a_id, l_eid, p_eids, l_dt in pool.map(_fetch_gamelog, list(aids_to_fetch.items())):
+                    if p_eids is not None:
+                        athletes_cache[a_id] = {
+                            "ts": now_ts,
+                            "team_latest_eid": l_eid,
+                            "played_eids": sorted(p_eids),
+                            "last_played_date": l_dt,
+                        }
+                        cache_dirty = True
+
+        if cache_dirty:
+            try:
+                _atomic_write_json(self.participation_cache_file, self._participation_cache)
+            except Exception:
+                pass
+
+        resolved: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for (tri, pk), aid in candidates.items():
+            if not aid:
+                continue
+            raw_last15 = (teams_cache.get(tri) or {}).get("last15") or []
+            cached_ath = athletes_cache.get(aid)
+            if not raw_last15 or not isinstance(cached_ath, Mapping):
+                continue
+            last15_tuples = [(str(pair[0]), str(pair[1])) for pair in raw_last15 if len(pair) >= 2]
+            played_set = set(str(x) for x in (cached_ath.get("played_eids") or []))
+            last_dt = str(cached_ath.get("last_played_date") or "") or None
+            consec_missed, played_15 = count_consecutive_missed_games(last15_tuples, played_set, last_dt)
+            resolved[(tri, pk)] = {
+                "athlete_id": aid,
+                "consecutive_missed_games": consec_missed,
+                "played_in_last_15": played_15,
+                "team_recent_games_checked": len(last15_tuples),
+                "last_played_date": last_dt,
+            }
+        return resolved
+
     # ---- Merge 3-Source Waterfall & Compute Kalshi Combo Safety Gate ----
     def _merge_team_roster_status(
         self,
@@ -1096,9 +1539,11 @@ class LiveInjuryMonitor:
         espn_leaders_team: Optional[Mapping[str, Any]],
         last_sheet_sync_dt: Optional[datetime.datetime],
         now_utc: datetime.datetime,
+        team_participation_by_key: Optional[Mapping[str, Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
         leader_keys: Set[str] = set((espn_leaders_team or {}).get("leader_keys") or set())
         leaders_list: List[Dict[str, str]] = list((espn_leaders_team or {}).get("leaders") or [])
+        part_map: Mapping[str, Mapping[str, Any]] = team_participation_by_key or {}
 
         espn_by_key: Dict[str, Mapping[str, Any]] = {
             str(it["player_key"]): it for it in espn_injuries_team if it.get("player_key")
@@ -1133,16 +1578,95 @@ class LiveInjuryMonitor:
             if last_sheet_sync_dt is not None:
                 if rep_dt is not None:
                     return rep_dt > last_sheet_sync_dt
-                # If absent on today's official PDF or T-35m boxscore with no older ESPN Out record, treat as fresh!
                 if from_locked_boxscore:
                     return True
                 if pdf_slot_dt is not None:
                     return pdf_slot_dt > last_sheet_sync_dt
                 return True
-            # When sheet sync timestamp is unrecorded, flag absences reported within the last 24h
             if rep_dt is not None:
                 return (now_utc - rep_dt).total_seconds() <= 86400.0
             return from_locked_boxscore
+
+        def _classify_15g_absence(
+            pk: str,
+            status_code: str,
+            is_star: bool,
+            two_way: bool,
+            base_fresh_sync: bool,
+            reported_at_iso: Optional[str],
+        ) -> Dict[str, Any]:
+            part = part_map.get(pk)
+            consec_missed: Optional[int] = (
+                int(part["consecutive_missed_games"])
+                if (part and part.get("consecutive_missed_games") is not None)
+                else None
+            )
+            played_15: Optional[int] = (
+                int(part["played_in_last_15"])
+                if (part and part.get("played_in_last_15") is not None)
+                else None
+            )
+            last_played_dt: Optional[str] = str(part.get("last_played_date") or "") or None if part else None
+
+            if status_code not in ("OUT", "DOUBTFUL") or two_way:
+                return {
+                    "consecutive_missed_games": consec_missed,
+                    "played_in_last_15": played_15,
+                    "last_played_date": last_played_dt,
+                    "absence_type": None,
+                    "is_long_term_out": False,
+                    "is_fresh_star_out": False,
+                    "absence_label_fa": None,
+                    "is_fresh_since_sheet_sync": False if two_way else base_fresh_sync,
+                }
+
+            # T3a Rule: > 5 consecutive missed games => LONG_TERM_OUT (already baked into Rolling-15 Form)
+            is_long_term = False
+            if consec_missed is not None:
+                is_long_term = consec_missed > LONG_TERM_OUT_THRESHOLD_GAMES
+            else:
+                # Offline fallback when 15-game schedule was not queried: > 12 days since report => long-term
+                rep_dt = parse_iso_utc(reported_at_iso)
+                if rep_dt is not None and (now_utc - rep_dt).total_seconds() > (12 * 86400.0):
+                    is_long_term = True
+
+            if is_long_term:
+                missed_txt = f"{consec_missed} بازی پیاپی غایب · " if consec_missed is not None else ""
+                return {
+                    "consecutive_missed_games": consec_missed,
+                    "played_in_last_15": played_15,
+                    "last_played_date": last_played_dt,
+                    "absence_type": "LONG_TERM_OUT",
+                    "is_long_term_out": True,
+                    "is_fresh_star_out": False,
+                    "absence_label_fa": f"LONG_TERM_OUT ({missed_txt}لحاظ‌شده در فرم)",
+                    # Suppress false STAR_OUT_ALERT for long-term absent stars!
+                    "is_fresh_since_sheet_sync": False,
+                }
+
+            if is_star:
+                missed_txt = f" · غایب {consec_missed} بازی اخیر" if consec_missed is not None else ""
+                return {
+                    "consecutive_missed_games": consec_missed,
+                    "played_in_last_15": played_15,
+                    "last_played_date": last_played_dt,
+                    "absence_type": "FRESH_STAR_OUT",
+                    "is_long_term_out": False,
+                    "is_fresh_star_out": True,
+                    "absence_label_fa": f"FRESH_STAR_OUT (غیبت تازه ستاره{missed_txt})",
+                    "is_fresh_since_sheet_sync": base_fresh_sync,
+                }
+
+            return {
+                "consecutive_missed_games": consec_missed,
+                "played_in_last_15": played_15,
+                "last_played_date": last_played_dt,
+                "absence_type": "ROTATION_OUT",
+                "is_long_term_out": False,
+                "is_fresh_star_out": False,
+                "absence_label_fa": "غایب چرخشی",
+                "is_fresh_since_sheet_sync": base_fresh_sync,
+            }
 
         # 1. Source 1 (Highest Priority when LINEUP_LOCKED): Official CDN 35-min Boxscore
         if lineup_locked and cdn_side:
@@ -1159,7 +1683,6 @@ class LiveInjuryMonitor:
                 )
                 is_st = bool(p.get("is_starter"))
                 is_star, is_key = _classify_importance(pk, is_st, two_way)
-                # Preserve pre-existing ESPN Out date ONLY if ESPN already had them Out; if they were GTD/unlisted and flipped to INACTIVE, use now_utc!
                 espn_was_already_out = bool(espn_ref and espn_ref.get("status_code") == "OUT")
                 rep_iso = (
                     str(espn_ref.get("reported_at_utc"))
@@ -1170,6 +1693,14 @@ class LiveInjuryMonitor:
                     str(p.get("reason") or "")
                     or str((pdf_ref or {}).get("reason") or "")
                     or str((espn_ref or {}).get("reason") or "")
+                )
+                abs_meta = _classify_15g_absence(
+                    pk,
+                    str(p["status_code"]),
+                    is_star,
+                    two_way,
+                    _is_fresh_absence(p["status_code"], rep_iso, True),
+                    rep_iso,
                 )
                 merged_players[pk] = {
                     "player_name": p["player_name"],
@@ -1184,7 +1715,7 @@ class LiveInjuryMonitor:
                     "is_two_way_gleague": two_way,
                     "reason": reason_txt,
                     "reported_at_utc": rep_iso,
-                    "is_fresh_since_sheet_sync": _is_fresh_absence(p["status_code"], rep_iso, True),
+                    **abs_meta,
                     "source": "NBA_CDN_BOXSCORE",
                 }
         else:
@@ -1201,7 +1732,6 @@ class LiveInjuryMonitor:
                     pdf_slot_dt.isoformat() if pdf_slot_dt else None
                 )
 
-                # If ESPN published a newer breaking downgrade (`OUT`) AFTER the hourly PDF timestamp, honor it
                 if espn_ref and espn_ref.get("status_code") == "OUT" and status_code != "OUT":
                     espn_dt = parse_iso_utc(str(espn_ref.get("reported_at_utc") or ""))
                     if espn_dt and pdf_slot_dt and espn_dt > pdf_slot_dt:
@@ -1209,6 +1739,14 @@ class LiveInjuryMonitor:
                         raw_status = "Out (Breaking ESPN)"
                         source_used = "ESPN_BREAKING_AFTER_PDF"
 
+                abs_meta = _classify_15g_absence(
+                    pk,
+                    status_code,
+                    is_star,
+                    two_way,
+                    _is_fresh_absence(status_code, rep_iso, False),
+                    rep_iso,
+                )
                 merged_players[pk] = {
                     "player_name": pdf_p["player_name"],
                     "player_key": pk,
@@ -1222,7 +1760,7 @@ class LiveInjuryMonitor:
                     "is_two_way_gleague": two_way,
                     "reason": str(pdf_p.get("reason") or (espn_ref or {}).get("reason") or ""),
                     "reported_at_utc": rep_iso,
-                    "is_fresh_since_sheet_sync": _is_fresh_absence(status_code, rep_iso, False),
+                    **abs_meta,
                     "source": source_used,
                 }
 
@@ -1231,7 +1769,6 @@ class LiveInjuryMonitor:
                 if pk in merged_players:
                     continue
                 espn_dt = parse_iso_utc(str(espn_p.get("reported_at_utc") or ""))
-                # When the team HAS filed tonight's Official NBA PDF (`pdf_slot_dt`), only accept post-PDF breaking updates
                 if has_pdf_submission is True and pdf_slot_dt is not None:
                     if espn_dt is None or espn_dt <= pdf_slot_dt:
                         continue
@@ -1240,6 +1777,14 @@ class LiveInjuryMonitor:
                 is_star, is_key = _classify_importance(pk, False, two_way)
                 rep_iso = str(espn_p.get("reported_at_utc") or "") or None
                 st_code = str(espn_p["status_code"])
+                abs_meta = _classify_15g_absence(
+                    pk,
+                    st_code,
+                    is_star,
+                    two_way,
+                    _is_fresh_absence(st_code, rep_iso, False),
+                    rep_iso,
+                )
                 merged_players[pk] = {
                     "player_name": espn_p["player_name"],
                     "player_key": pk,
@@ -1253,7 +1798,7 @@ class LiveInjuryMonitor:
                     "is_two_way_gleague": two_way,
                     "reason": str(espn_p.get("reason") or ""),
                     "reported_at_utc": rep_iso,
-                    "is_fresh_since_sheet_sync": _is_fresh_absence(st_code, rep_iso, False),
+                    **abs_meta,
                     "source": "ESPN_INJURIES_JSON",
                 }
 
@@ -1274,6 +1819,13 @@ class LiveInjuryMonitor:
                         "is_two_way_gleague": False,
                         "reason": f"Leader ({ldr['stat_label']})",
                         "reported_at_utc": None,
+                        "consecutive_missed_games": 0,
+                        "played_in_last_15": None,
+                        "last_played_date": None,
+                        "absence_type": None,
+                        "is_long_term_out": False,
+                        "is_fresh_star_out": False,
+                        "absence_label_fa": None,
                         "is_fresh_since_sheet_sync": False,
                         "source": "ESPN_SCOREBOARD_LEADERS",
                     }
@@ -1284,7 +1836,7 @@ class LiveInjuryMonitor:
             key=lambda p: (
                 1 if p["is_two_way_gleague"] else 0,
                 status_rank.get(p["status_code"], 5),
-                0 if p["is_star_player"] else (1 if p["is_key_player"] else 2),
+                0 if p.get("is_fresh_star_out") else (1 if p["is_star_player"] else (2 if p["is_key_player"] else 3)),
                 0 if p["is_starter"] else 1,
                 p["player_name"],
             )
@@ -1309,6 +1861,11 @@ class LiveInjuryMonitor:
                         "is_star_player": p["is_star_player"],
                         "is_key_player": p["is_key_player"],
                         "is_fresh_since_sheet_sync": p["is_fresh_since_sheet_sync"],
+                        "absence_type": p.get("absence_type"),
+                        "is_long_term_out": bool(p.get("is_long_term_out")),
+                        "is_fresh_star_out": bool(p.get("is_fresh_star_out")),
+                        "consecutive_missed_games": p.get("consecutive_missed_games"),
+                        "absence_label_fa": p.get("absence_label_fa"),
                         "reason": p["reason"],
                         "source": p["source"],
                     }
@@ -1326,6 +1883,11 @@ class LiveInjuryMonitor:
                     "is_star_player": p["is_star_player"],
                     "is_key_player": p["is_key_player"],
                     "is_fresh_since_sheet_sync": False,
+                    "absence_type": None,
+                    "is_long_term_out": False,
+                    "is_fresh_star_out": False,
+                    "consecutive_missed_games": 0,
+                    "absence_label_fa": None,
                     "reason": p["reason"],
                     "source": p["source"],
                 }
@@ -1377,6 +1939,8 @@ class LiveInjuryMonitor:
         opp_roster = away_roster if is_home_selected else home_roster
         opp_tricode = game["away_tricode"] if is_home_selected else game["home_tricode"]
 
+        home_players: Sequence[Mapping[str, Any]] = home_roster.get("players") or []
+        away_players: Sequence[Mapping[str, Any]] = away_roster.get("players") or []
         sel_players: Sequence[Mapping[str, Any]] = sel_roster.get("players") or []
         opp_players: Sequence[Mapping[str, Any]] = opp_roster.get("players") or []
         sync_dt_cur = parse_iso_utc(last_sheet_synced_at)
@@ -1384,10 +1948,27 @@ class LiveInjuryMonitor:
         def _is_player_fresh_out(p: Mapping[str, Any]) -> bool:
             if p.get("status_code") not in ("OUT", "DOUBTFUL"):
                 return False
+            # T3a: Long-term absent stars (>5 consecutive missed games) are already baked into Form & roster
+            if p.get("is_long_term_out"):
+                return False
             rep_dt = parse_iso_utc(str(p.get("reported_at_utc") or ""))
             if sync_dt_cur is not None and rep_dt is not None:
                 return rep_dt > sync_dt_cur
             return bool(p.get("is_fresh_since_sheet_sync"))
+
+        # 15-game rolling form fresh vs long-term star absence lists (for Fair_Adj ¢ & T1/T2 combo gate)
+        home_fresh_15g = [p["player_name"] for p in home_players if p.get("is_fresh_star_out")]
+        away_fresh_15g = [p["player_name"] for p in away_players if p.get("is_fresh_star_out")]
+        home_long_term_15g = [
+            p["player_name"] for p in home_players if p.get("is_star_player") and p.get("is_long_term_out")
+        ]
+        away_long_term_15g = [
+            p["player_name"] for p in away_players if p.get("is_star_player") and p.get("is_long_term_out")
+        ]
+        sel_fresh_15g = home_fresh_15g if is_home_selected else away_fresh_15g
+        opp_fresh_15g = away_fresh_15g if is_home_selected else home_fresh_15g
+        sel_long_term_15g = home_long_term_15g if is_home_selected else away_long_term_15g
+        opp_long_term_15g = away_long_term_15g if is_home_selected else home_long_term_15g
 
         sel_fresh_star_outs = [
             p["player_name"]
@@ -1400,6 +1981,7 @@ class LiveInjuryMonitor:
             if (p.get("is_key_player") or p.get("is_star_player"))
             and p.get("status_code") in ("GTD", "DOUBTFUL")
             and p["player_name"] not in sel_fresh_star_outs
+            and not p.get("is_long_term_out")
         ]
         opp_fresh_star_outs = [
             p["player_name"]
@@ -1411,6 +1993,7 @@ class LiveInjuryMonitor:
             for p in opp_players
             if (p.get("is_key_player") or p.get("is_star_player"))
             and p.get("status_code") in ("GTD", "DOUBTFUL")
+            and not p.get("is_long_term_out")
         ]
 
         not_yet_submitted = sel_roster.get("official_pdf_submitted") is False and not lineup_locked
@@ -1420,7 +2003,7 @@ class LiveInjuryMonitor:
             names_str = "، ".join(sel_fresh_star_outs)
             badge_fa = f"🚨 STAR_OUT_ALERT · غیبت تازه ستاره ({selected_team_tricode})"
             reason_fa = (
-                f"غیبت تازه ستاره تیم منتخب {selected_team_tricode} ({names_str}) نسبت به آخرین سینک شیت "
+                f"غیبت تازه ستاره تیم منتخب {selected_team_tricode} ({names_str} · FRESH_STAR_OUT) نسبت به آخرین سینک شیت "
                 f"({(last_sheet_synced_at or 'ثبت‌نشده')[:16].replace('T', ' ')})! "
                 f"پیش از ورود در Kalshi، راستر پایپ‌لاین را بروزرسانی و شیت را مجدداً همگام‌سازی کنید."
             )
@@ -1444,16 +2027,21 @@ class LiveInjuryMonitor:
         else:
             gate_status = "READY"
             needs_sheet_resync = False
+            lt_note = (
+                f" (غایب قدیمی لحاظ‌شده در فرم: {'، '.join(sel_long_term_15g)})"
+                if sel_long_term_15g
+                else ""
+            )
             if lineup_locked:
                 badge_fa = f"✅ READY · ترکیب نهایی ۳۰ دقیقه‌ای {selected_team_tricode} قفل شد"
                 reason_fa = (
                     f"ترکیب نهایی و استارترهای {selected_team_tricode} در باکس‌اسکور رسمی NBA تایید شد "
-                    f"و هیچ بازیکن کلیدی Questionable یا غیبت تازه ستاره ندارد."
+                    f"و هیچ بازیکن کلیدی Questionable یا غیبت تازه ستاره ندارد{lt_note}."
                 )
             else:
                 badge_fa = f"✅ READY · گزارش تمیز (قفل نهایی {deadline_et} / {deadline_pst})"
                 reason_fa = (
-                    f"تیم منتخب {selected_team_tricode} هیچ بازیکن کلیدی Questionable یا غیبت تازه ستاره ندارد "
+                    f"تیم منتخب {selected_team_tricode} هیچ بازیکن کلیدی Questionable یا غیبت تازه ستاره ندارد{lt_note} "
                     f"(ساعت لیست نهایی ۳۰ دقیقه‌ای: {deadline_et} / {deadline_pst})."
                 )
 
@@ -1478,6 +2066,14 @@ class LiveInjuryMonitor:
             "selected_team_key_gtds": sel_key_gtds,
             "opponent_fresh_star_outs": opp_fresh_star_outs,
             "opponent_key_gtds": opp_key_gtds,
+            "home_fresh_star_outs_15g": home_fresh_15g,
+            "away_fresh_star_outs_15g": away_fresh_15g,
+            "home_long_term_star_outs_15g": home_long_term_15g,
+            "away_long_term_star_outs_15g": away_long_term_15g,
+            "selected_team_fresh_star_outs_15g": sel_fresh_15g,
+            "opponent_fresh_star_outs_15g": opp_fresh_15g,
+            "selected_team_long_term_star_outs_15g": sel_long_term_15g,
+            "opponent_long_term_star_outs_15g": opp_long_term_15g,
         }
 
     def _resolve_decisions_map_for_pending(
@@ -1516,8 +2112,8 @@ class LiveInjuryMonitor:
         force: bool = True,
     ) -> Dict[str, Any]:
         """
-        Execute the 3-Source Waterfall Cascade across today's & tomorrow's `PENDING` games,
-        update the thread-safe memory + `/app/data/live_injury_monitor_cache.json` cache,
+        Execute the 3-Source Waterfall Cascade + 15-Game Participation Tracker across today's & tomorrow's
+        `PENDING` games, update thread-safe memory + `/app/data/live_injury_monitor_cache.json`,
         and return the complete live monitor snapshot.
         """
         with self._lock:
@@ -1556,6 +2152,17 @@ class LiveInjuryMonitor:
                 pdf_parsed, s2_meta = fut_s2.result()
                 espn_inj_by_team, espn_ldr_by_team, s3_meta = fut_s3.result()
 
+            participation_by_team_player = self._resolve_recent15_participation(
+                pending_games=pending_games,
+                cdn_by_gid=cdn_by_gid,
+                pdf_parsed=pdf_parsed,
+                espn_inj_by_team=espn_inj_by_team,
+                now_utc=dt_now,
+            )
+            part_by_team: Dict[str, Dict[str, Dict[str, Any]]] = {}
+            for (tri_k, p_key), p_info in participation_by_team_player.items():
+                part_by_team.setdefault(tri_k, {})[p_key] = p_info
+
             decisions_by_gid = self._resolve_decisions_map_for_pending(eff_mode, pending_games)
 
             games_payload: List[Dict[str, Any]] = []
@@ -1579,6 +2186,7 @@ class LiveInjuryMonitor:
                     espn_leaders_team=espn_ldr_by_team.get(away_tri),
                     last_sheet_sync_dt=last_sync_dt,
                     now_utc=dt_now,
+                    team_participation_by_key=part_by_team.get(away_tri),
                 )
                 home_roster = self._merge_team_roster_status(
                     game_date=g["date"],
@@ -1591,6 +2199,7 @@ class LiveInjuryMonitor:
                     espn_leaders_team=espn_ldr_by_team.get(home_tri),
                     last_sheet_sync_dt=last_sync_dt,
                     now_utc=dt_now,
+                    team_participation_by_key=part_by_team.get(home_tri),
                 )
 
                 card = decisions_by_gid.get(gid) or {}
@@ -1613,6 +2222,16 @@ class LiveInjuryMonitor:
                     now_utc=dt_now,
                 )
 
+                card_adj_probe = dict(card) if card else {}
+                if card_adj_probe.get("actual_dir") == "PENDING":
+                    compute_pending_card_injury_adjusted_fair(
+                        card_adj_probe,
+                        home_fresh_star_outs=safety_gate.get("home_fresh_star_outs_15g") or (),
+                        away_fresh_star_outs=safety_gate.get("away_fresh_star_outs_15g") or (),
+                        home_long_term_star_outs=safety_gate.get("home_long_term_star_outs_15g") or (),
+                        away_long_term_star_outs=safety_gate.get("away_long_term_star_outs_15g") or (),
+                    )
+
                 game_entry = {
                     "game_id": gid,
                     "date": g["date"],
@@ -1632,6 +2251,9 @@ class LiveInjuryMonitor:
                     "model_predicted_team": card.get("predicted_team_tricode"),
                     "fair_prob_pct": card.get("fair_prob_pct"),
                     "fair_cents": card.get("fair_cents"),
+                    "fair_adj_prob_pct": card_adj_probe.get("fair_adj_prob_pct", card.get("fair_prob_pct")),
+                    "fair_adj_cents": card_adj_probe.get("fair_adj_cents", card.get("fair_cents")),
+                    "injury_logit_delta_up": card_adj_probe.get("injury_logit_delta_up", 0.0),
                     "combo_safety_gate": safety_gate,
                     "away_team_report": away_roster,
                     "home_team_report": home_roster,
@@ -1784,6 +2406,14 @@ class LiveInjuryMonitor:
                     last_sheet_synced_at=last_synced_at_str,
                     now_utc=dt_now,
                 )
+                card_adj_probe = dict(card)
+                compute_pending_card_injury_adjusted_fair(
+                    card_adj_probe,
+                    home_fresh_star_outs=gate.get("home_fresh_star_outs_15g") or (),
+                    away_fresh_star_outs=gate.get("away_fresh_star_outs_15g") or (),
+                    home_long_term_star_outs=gate.get("home_long_term_star_outs_15g") or (),
+                    away_long_term_star_outs=gate.get("away_long_term_star_outs_15g") or (),
+                )
                 entry_copy = {
                     **ge,
                     "action_tier_key": at_key,
@@ -1792,6 +2422,9 @@ class LiveInjuryMonitor:
                     "model_predicted_team": card.get("predicted_team_tricode"),
                     "fair_prob_pct": card.get("fair_prob_pct"),
                     "fair_cents": card.get("fair_cents"),
+                    "fair_adj_prob_pct": card_adj_probe.get("fair_adj_prob_pct", card.get("fair_prob_pct")),
+                    "fair_adj_cents": card_adj_probe.get("fair_adj_cents", card.get("fair_cents")),
+                    "injury_logit_delta_up": card_adj_probe.get("injury_logit_delta_up", 0.0),
                     "combo_safety_gate": gate,
                 }
             else:
@@ -1844,14 +2477,18 @@ class LiveInjuryMonitor:
         dataset_mode: str,
         target_date: Optional[str] = None,
         allow_network_if_cold: bool = True,
+        kalshi_price_feed: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Attach `live_injury_monitor` metadata and per-game `live_injury` (chips + `combo_safety_gate`)
-        to `PENDING` decision cards in `walkforward-dashboard` or `kalshi_operational_view`
-        WITHOUT mutating any `Model_Prob_UP`, `fair_cents`, `Tier 1/2/3`, or historical numbers.
+        Attach `live_injury_monitor`, `Injury-Adjusted Fair ¢` (`Fair_Adj ¢`), `kalshi_market`
+        (`Kalshi Live ¢`, `Edge ¢`, `Market Sanity Veto`), and rebuild `slate_operational_baskets`
+        with `T1 (ANCHOR_H ★)`, `T2 (VALUE_PLUS ★)`, and balanced `2+2`/`3+2` split combos
+        WITHOUT mutating `Model_Prob_UP`, `fair_cents`, `Tier 1/2/3`, or settled historical numbers.
         """
         if not payload:
             return None
+        from .pregame_form_engine import build_slate_operational_baskets
+
         view = self.build_view(
             dataset_mode=dataset_mode,
             target_date=target_date,
@@ -1859,36 +2496,125 @@ class LiveInjuryMonitor:
         )
         by_id: Mapping[str, Dict[str, Any]] = view.get("games_by_id") or {}
 
+        kalshi_snap: Optional[Dict[str, Any]] = None
+        if kalshi_price_feed is not None:
+            try:
+                kalshi_snap = kalshi_price_feed.get_snapshot(force_refresh=False)
+            except Exception:
+                kalshi_snap = None
+
+        def _enrich_single_card(c: Dict[str, Any]) -> None:
+            gid = str(c.get("game_id") or "")
+            is_pending = c.get("actual_dir") == "PENDING"
+            home_fresh: Sequence[str] = ()
+            away_fresh: Sequence[str] = ()
+            home_lt: Sequence[str] = ()
+            away_lt: Sequence[str] = ()
+
+            if gid and gid in by_id:
+                ge = by_id[gid]
+                gate_obj = ge["combo_safety_gate"]
+                c["live_injury"] = {
+                    "lineup_locked": ge["lineup_locked"],
+                    "lineup_stage": ge["lineup_stage"],
+                    "combo_safety_gate": gate_obj,
+                    "away_chips": ge["away_team_report"]["chips"],
+                    "home_chips": ge["home_team_report"]["chips"],
+                    "away_starters": ge["away_team_report"]["starters"],
+                    "home_starters": ge["home_team_report"]["starters"],
+                }
+                home_fresh = gate_obj.get("home_fresh_star_outs_15g") or ()
+                away_fresh = gate_obj.get("away_fresh_star_outs_15g") or ()
+                home_lt = gate_obj.get("home_long_term_star_outs_15g") or ()
+                away_lt = gate_obj.get("away_long_term_star_outs_15g") or ()
+
+            if is_pending:
+                compute_pending_card_injury_adjusted_fair(
+                    c,
+                    home_fresh_star_outs=home_fresh,
+                    away_fresh_star_outs=away_fresh,
+                    home_long_term_star_outs=home_lt,
+                    away_long_term_star_outs=away_lt,
+                )
+                at = c.get("action_tier") or {}
+                at_key = str(at.get("action_tier_key") or "TIER_X")
+                if at_key == "TIER_U" and at.get("contrarian_team_tricode"):
+                    rec_team = str(at["contrarian_team_tricode"])
+                    base_fc = int(at.get("upset_fair_cents") or (100 - int(c.get("fair_cents") or 50)))
+                    adj_up_c = int(c.get("fair_adj_up_cents") or c.get("fair_up_cents") or 50)
+                    adj_fc = adj_up_c if at.get("contrarian_dir") == "UP" else (100 - adj_up_c)
+                else:
+                    rec_team = str(at.get("recommended_team_tricode") or c.get("predicted_team_tricode") or c.get("home_tricode") or "")
+                    base_fc = int(c.get("fair_cents") or 50)
+                    adj_fc = int(c.get("fair_adj_cents") or base_fc)
+
+                matchup_q = None
+                feed_st = "DISABLED"
+                fetched_utc = None
+                if kalshi_price_feed is not None and kalshi_snap is not None:
+                    feed_st = str(kalshi_snap.get("status") or "OK")
+                    fetched_utc = kalshi_snap.get("fetched_at_utc")
+                    matchup_q = kalshi_price_feed.lookup_matchup_quotes(
+                        game_date=str(c.get("date") or ""),
+                        away_tricode=str(c.get("away_tricode") or ""),
+                        home_tricode=str(c.get("home_tricode") or ""),
+                        snapshot=kalshi_snap,
+                    )
+                c["kalshi_market"] = evaluate_game_kalshi_market_gate(
+                    away_tricode=str(c.get("away_tricode") or ""),
+                    home_tricode=str(c.get("home_tricode") or ""),
+                    recommended_team_tricode=rec_team,
+                    base_fair_cents=base_fc,
+                    fair_adj_cents=adj_fc,
+                    matchup_quotes=matchup_q,
+                    feed_status=feed_st,
+                    fetched_at_utc=fetched_utc,
+                )
+
         def _attach_list(cards: Optional[Sequence[Dict[str, Any]]]) -> None:
             if not cards:
                 return
             for c in cards:
-                if not isinstance(c, dict):
-                    continue
-                gid = str(c.get("game_id") or "")
-                if gid and gid in by_id:
-                    ge = by_id[gid]
-                    c["live_injury"] = {
-                        "lineup_locked": ge["lineup_locked"],
-                        "lineup_stage": ge["lineup_stage"],
-                        "combo_safety_gate": ge["combo_safety_gate"],
-                        "away_chips": ge["away_team_report"]["chips"],
-                        "home_chips": ge["home_team_report"]["chips"],
-                        "away_starters": ge["away_team_report"]["starters"],
-                        "home_starters": ge["home_team_report"]["starters"],
-                    }
+                if isinstance(c, dict):
+                    _enrich_single_card(c)
 
         _attach_list(payload.get("pending_games"))
         _attach_list(payload.get("tonight_games"))
         _attach_list(payload.get("games"))
+
         baskets = payload.get("slate_operational_baskets")
         if isinstance(baskets, dict):
             cb = baskets.get("combo_basket") or {}
-            _attach_list(cb.get("core_games"))
-            _attach_list(cb.get("plus_games"))
-            _attach_list((baskets.get("tier_h_basket") or {}).get("games"))
-            _attach_list((baskets.get("tier_u_basket") or {}).get("games"))
-            _attach_list((baskets.get("tier_x_basket") or {}).get("games"))
+            seen_gids: Set[str] = set()
+            ordered_basket_cards: List[Dict[str, Any]] = []
+            for grp in (
+                cb.get("core_games") or [],
+                cb.get("plus_games") or [],
+                (baskets.get("tier_h_basket") or {}).get("games") or [],
+                (baskets.get("tier_u_basket") or {}).get("games") or [],
+                (baskets.get("tier_x_basket") or {}).get("games") or [],
+            ):
+                for c in grp:
+                    if isinstance(c, dict):
+                        gid = str(c.get("game_id") or "")
+                        if gid not in seen_gids:
+                            seen_gids.add(gid)
+                            _enrich_single_card(c)
+                            ordered_basket_cards.append(c)
+            ordered_basket_cards.sort(
+                key=lambda x: (str(x.get("start_time_utc") or ""), str(x.get("game_id") or ""))
+            )
+            if ordered_basket_cards and any(x.get("actual_dir") == "PENDING" for x in ordered_basket_cards):
+                payload["slate_operational_baskets"] = build_slate_operational_baskets(
+                    baskets.get("slate_date"),
+                    ordered_basket_cards,
+                    payload.get("tier_u_train_guard") or {},
+                )
+
+        if kalshi_snap is not None:
+            payload["kalshi_live_feed"] = {
+                k: v for k, v in kalshi_snap.items() if k != "quotes_by_matchup"
+            }
 
         monitor_header = {k: v for k, v in view.items() if k != "games_by_id"}
         payload["live_injury_monitor"] = monitor_header

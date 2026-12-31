@@ -1255,6 +1255,10 @@ export interface NightlyBoardGameRow {
   game_status_text: string;
   pregame?: PregameTeamRecord;
   live_injury?: GameLiveInjuryOverlay;
+  kalshi_market?: KalshiGameMarketGate;
+  fair_adj_cents?: number;
+  fair_adj_prob_pct?: number;
+  has_injury_adjustment?: boolean;
   full_name: NightlyModeGameEval | null;
   tricode: NightlyModeGameEval | null;
   modes_agree: boolean;
@@ -1303,6 +1307,7 @@ export interface NightlySignalBoardResponse {
   games: NightlyBoardGameRow[];
   kalshi_operational_view?: KalshiOperationalView;
   live_injury_monitor?: LiveInjuryMonitorHeader;
+  kalshi_live_feed?: KalshiLiveFeedHeader;
   query_ms: number;
 }
 
@@ -1839,19 +1844,88 @@ export interface TierUTrainGuardSummary {
   leak_free_4season_loso_reference?: Record<string, unknown>;
 }
 
+export type ComboLegRole = 'COMBO_CORE' | 'ANCHOR_H' | 'VALUE_PLUS' | 'COMBO_PLUS';
+
+export interface KalshiGameMarketGate {
+  available: boolean;
+  feed_status: string;
+  fetched_at_utc?: string | null;
+  recommended_team_tricode: string;
+  ticker?: string | null;
+  event_ticker?: string | null;
+  kalshi_live_cents: number | null;
+  yes_bid_cents?: number | null;
+  yes_ask_cents?: number | null;
+  mid_cents?: number | null;
+  last_price_cents?: number | null;
+  spread_cents?: number | null;
+  price_basis?: string;
+  volume_contracts?: number | null;
+  is_extreme_in_play?: boolean;
+  away_kalshi_cents?: number | null;
+  home_kalshi_cents?: number | null;
+  base_fair_cents: number;
+  fair_adj_cents: number;
+  edge_cents: number | null;
+  gap_vs_base_fair_cents: number | null;
+  market_sanity_veto: boolean;
+  veto_threshold_cents?: number;
+  veto_badge_fa?: string | null;
+  veto_reason_fa?: string | null;
+}
+
+export interface KalshiLiveFeedHeader {
+  ok: boolean;
+  available: boolean;
+  status: string;
+  fetched_at_utc?: string | null;
+  cache_ttl_sec?: number;
+  cache_hit?: boolean;
+  cache_age_sec?: number;
+  is_stale?: boolean;
+  markets_count?: number;
+  matchups_count?: number;
+  error?: string | null;
+}
+
 export interface CoreMultiComboFairSummary {
+  combo_id?: string;
+  title_fa?: string;
   leg_count: number;
   legs: Array<{
     game_id: string;
     matchup: string;
     recommended_team_tricode: string;
     predicted_dir: 'UP' | 'DOWN';
+    combo_leg_role?: string | null;
     fair_prob_pct: number;
     fair_cents: number;
+    base_fair_cents?: number;
+    kalshi_live_cents?: number | null;
+    edge_cents?: number | null;
   }>;
   combined_fair_prob_pct: number;
   combined_fair_cents: number;
+  combined_kalshi_cents?: number | null;
+  combined_edge_cents?: number | null;
   breakeven_decimal_odds: number | null;
+}
+
+export interface BalancedSplitCombosSummary {
+  mode: '2+2' | '3+2' | string;
+  total_legs: number;
+  prob_gap_pct?: number;
+  title_fa: string;
+  combos: CoreMultiComboFairSummary[];
+}
+
+export interface HeldOrVetoedComboCandidate {
+  game_id: string;
+  matchup: string;
+  recommended_team_tricode: string;
+  base_action_tier: string;
+  reason_fa: string;
+  market_sanity_veto?: boolean;
 }
 
 export interface SlateOperationalBaskets {
@@ -1863,11 +1937,15 @@ export interface SlateOperationalBaskets {
     subtitle_fa: string;
     core_count: number;
     plus_count: number;
+    anchor_h_count?: number;
+    value_plus_count?: number;
     total_count: number;
     core_games: GameDecisionCard[];
     plus_games: GameDecisionCard[];
     core_2leg: CoreMultiComboFairSummary | null;
     core_3leg: CoreMultiComboFairSummary | null;
+    split_combos?: BalancedSplitCombosSummary | null;
+    held_or_vetoed_games?: HeldOrVetoedComboCandidate[];
   };
   tier_h_basket: {
     title_fa: string;
@@ -1910,6 +1988,11 @@ export interface LiveInjuryPlayerChip {
   is_star_player: boolean;
   is_key_player: boolean;
   is_fresh_since_sheet_sync: boolean;
+  absence_type?: 'LONG_TERM_OUT' | 'FRESH_STAR_OUT' | 'ROTATION_OUT' | null;
+  is_long_term_out?: boolean;
+  is_fresh_star_out?: boolean;
+  consecutive_missed_games?: number | null;
+  absence_label_fa?: string | null;
   reason: string;
   source: string;
 }
@@ -1935,6 +2018,14 @@ export interface ComboSafetyGateInfo {
   selected_team_key_gtds: string[];
   opponent_fresh_star_outs: string[];
   opponent_key_gtds: string[];
+  home_fresh_star_outs_15g?: string[];
+  away_fresh_star_outs_15g?: string[];
+  home_long_term_star_outs_15g?: string[];
+  away_long_term_star_outs_15g?: string[];
+  selected_team_fresh_star_outs_15g?: string[];
+  opponent_fresh_star_outs_15g?: string[];
+  selected_team_long_term_star_outs_15g?: string[];
+  opponent_long_term_star_outs_15g?: string[];
 }
 
 export interface GameLiveInjuryOverlay {
@@ -2018,6 +2109,7 @@ export interface KalshiOperationalView {
   action_tiers_historical: Record<string, ActionTierWindowSummary>;
   games: GameDecisionCard[];
   live_injury_monitor?: LiveInjuryMonitorHeader;
+  kalshi_live_feed?: KalshiLiveFeedHeader;
 }
 
 export interface GameDecisionCard extends SingleEngineGameVerdict {
@@ -2038,6 +2130,21 @@ export interface GameDecisionCard extends SingleEngineGameVerdict {
   away_score: number | null;
   home_score: number | null;
   margin: number | null;
+  fair_adj_prob_up_pct?: number;
+  fair_adj_prob_pct?: number;
+  fair_adj_cents?: number;
+  fair_adj_up_cents?: number;
+  fair_adj_down_cents?: number;
+  injury_logit_delta_up?: number;
+  injury_logit_delta_selected?: number;
+  has_injury_adjustment?: boolean;
+  home_fresh_star_outs?: string[];
+  away_fresh_star_outs?: string[];
+  home_long_term_star_outs?: string[];
+  away_long_term_star_outs?: string[];
+  kalshi_market?: KalshiGameMarketGate;
+  combo_leg_role?: ComboLegRole | null;
+  combo_hold_reason_fa?: string | null;
   action_tier?: GameActionTierInfo;
   live_injury?: GameLiveInjuryOverlay;
   idx_5_form: Idx5FormGameMeta;
@@ -2081,6 +2188,7 @@ export interface WalkForwardDashboardResponse {
   train_cutoff_date: string;
   sync_freshness?: SyncFreshnessMeta;
   live_injury_monitor?: LiveInjuryMonitorHeader;
+  kalshi_live_feed?: KalshiLiveFeedHeader;
   total_rows?: number;
   settled_rows?: number;
   pending_rows?: number;

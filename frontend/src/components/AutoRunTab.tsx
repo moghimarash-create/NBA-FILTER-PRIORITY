@@ -306,6 +306,10 @@ export const AutoRunTab: React.FC<Props> = ({
             nightlyBoard?.live_injury_monitor ||
             nightlyBoard?.kalshi_operational_view?.live_injury_monitor
           }
+          kalshiFeed={
+            nightlyBoard?.kalshi_live_feed ||
+            nightlyBoard?.kalshi_operational_view?.kalshi_live_feed
+          }
           isRefreshing={refreshingInjuries}
           onManualRefresh={handleManualRefreshInjuries}
           onAutoCountdownElapsed={fetchNightlyBoard}

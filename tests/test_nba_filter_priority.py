@@ -2805,4 +2805,332 @@ def test_live_injury_monitor_waterfall_safety_gate_scheduler_and_zero_backtest_m
         assert all("live_injury" in g for g in dash_after_inj["pending_games"])
 
 
+def test_kalshi_t1_anchor_h_t2_value_plus_t3_fresh_vs_long_term_injury_and_market_veto(
+    tmp_path: Path,
+) -> None:
+    """
+    Comprehensive Verification Suite for the 3 Smart Kalshi Operational Adjustments:
+      1. `T3b`: Public Kalshi `KXNBAGAME` v2 parser (`yes_ask_dollars`), 2-min TTL cache,
+         `Edge ¢ = Fair_Adj ¢ - Kalshi Live ¢`, and `Market Sanity Veto` (`Kalshi < Base Fair - 12¢`).
+      2. `T3a`: 15-game participation (`> 5` consecutive missed games => `LONG_TERM_OUT` without
+         false `STAR_OUT_ALERT` and `0.0` logit delta; `<= 5` missed => `FRESH_STAR_OUT` with
+         exact `-0.28` / `+0.28` logit adjustment on `PENDING` `Fair_Adj ¢`, zero mutation of base `Model_Prob_UP`).
+      3. `T1` (`ANCHOR_H ★`), `T2` (`VALUE_PLUS ★ >= 68% & <= Fair_Adj - 4¢ & no opposing 3/3 ★`),
+         and optimal balanced `2+2` (4 legs) & `3+2` (5 legs) split combos.
+    """
+    import math
+    from typing import Mapping
 
+    from backend.kalshi_live_prices import (
+        KalshiLivePriceFeed,
+        evaluate_game_kalshi_market_gate,
+        parse_kalshi_market_quote,
+        parse_kalshi_nba_ticker,
+    )
+    from backend.live_injury_monitor import (
+        LiveInjuryMonitor,
+        compute_pending_card_injury_adjusted_fair,
+        count_consecutive_missed_games,
+    )
+    from backend.pregame_form_engine import (
+        build_balanced_split_combos,
+        build_slate_operational_baskets,
+    )
+
+    # --- 1. T3b: Kalshi Ticker, Dollar String Parsing, 2-Min Cache & Market Sanity Veto (>12¢) ---
+    tk = parse_kalshi_nba_ticker("KXNBAGAME-26DEC31BKNSAC-BKN")
+    assert tk is not None
+    assert tk["date"] == "2026-12-31"
+    assert tk["away_tricode"] == "BKN"
+    assert tk["home_tricode"] == "SAC"
+    assert tk["side_tricode"] == "BKN"
+
+    q_bkn = parse_kalshi_market_quote(
+        {
+            "ticker": "KXNBAGAME-26DEC31BKNSAC-BKN",
+            "status": "active",
+            "yes_bid": None,
+            "yes_ask": None,
+            "yes_bid_dollars": "0.6400",
+            "yes_ask_dollars": "0.6500",
+            "last_price_dollars": "0.6500",
+            "volume_fp": "63435.18",
+        }
+    )
+    assert q_bkn is not None
+    assert q_bkn["kalshi_live_cents"] == 65
+    assert q_bkn["yes_bid_cents"] == 64
+    assert q_bkn["yes_ask_cents"] == 65
+
+    call_count = {"n": 0}
+    should_fail = {"v": False}
+
+    def _mock_kalshi_http(url: str, headers: Mapping[str, str], timeout_sec: float):
+        call_count["n"] += 1
+        assert "series_ticker=KXNBAGAME" in url
+        if should_fail["v"]:
+            return 503, b"", "HTTP 503"
+        body = {
+            "cursor": "",
+            "markets": [
+                {
+                    "ticker": "KXNBAGAME-26DEC31BKNSAC-BKN",
+                    "status": "active",
+                    "yes_bid_dollars": "0.6400",
+                    "yes_ask_dollars": "0.6500",
+                },
+                {
+                    "ticker": "KXNBAGAME-26DEC31MIAOKC-OKC",
+                    "status": "active",
+                    "yes_bid_dollars": "0.5500",
+                    "yes_ask_dollars": "0.5600",
+                },
+            ],
+        }
+        return 200, json.dumps(body).encode("utf-8"), None
+
+    feed = KalshiLivePriceFeed(http_fetcher=_mock_kalshi_http, cache_ttl_sec=120.0)
+    snap1 = feed.get_snapshot()
+    assert snap1["available"] is True
+    assert snap1["cache_hit"] is False
+    assert snap1["markets_count"] == 2
+    assert call_count["n"] == 1
+
+    # Second call within 2-min TTL MUST hit memory cache without calling HTTP again
+    snap2 = feed.get_snapshot()
+    assert snap2["cache_hit"] is True
+    assert call_count["n"] == 1
+
+    # Graceful stale fallback when upstream fails on forced refresh
+    should_fail["v"] = True
+    snap_stale = feed.get_snapshot(force_refresh=True)
+    assert snap_stale["available"] is True
+    assert snap_stale["is_stale"] is True
+    assert snap_stale["status"] == "STALE_CACHE_FALLBACK"
+
+    # Market Sanity Veto exact boundary (> 12c below Base Fair c)
+    okc_quotes = feed.lookup_matchup_quotes(
+        game_date="2026-12-31", away_tricode="MIA", home_tricode="OKC", snapshot=snap1
+    )
+    veto_20c = evaluate_game_kalshi_market_gate(
+        away_tricode="MIA",
+        home_tricode="OKC",
+        recommended_team_tricode="OKC",
+        base_fair_cents=76,
+        fair_adj_cents=70,
+        matchup_quotes=okc_quotes,
+    )
+    assert veto_20c["kalshi_live_cents"] == 56
+    assert veto_20c["edge_cents"] == 14  # 70 - 56
+    assert veto_20c["market_sanity_veto"] is True  # 76 - 56 = 20 > 12
+
+    no_veto_exact_12c = evaluate_game_kalshi_market_gate(
+        away_tricode="MIA",
+        home_tricode="OKC",
+        recommended_team_tricode="OKC",
+        base_fair_cents=68,  # 68 - 56 = 12 (not strictly > 12)
+        fair_adj_cents=68,
+        matchup_quotes=okc_quotes,
+    )
+    assert no_veto_exact_12c["market_sanity_veto"] is False
+
+    # --- 2. T3a: 15-Game LONG_TERM_OUT (>5 missed) vs FRESH_STAR_OUT (<=5 missed) & -0.28/+0.28 Logit ---
+    last15_det = [(f"401910{100 + i}", f"2026-12-{i + 1:02d}") for i in range(15)]
+    # Cade Cunningham: 0 played in last 15 -> 15 consecutive missed (> 5 => LONG_TERM_OUT)
+    c_missed_cade, p15_cade = count_consecutive_missed_games(last15_det, set(), "2026-11-22")
+    assert c_missed_cade == 15 and p15_cade == 0
+    # Tyrese Haliburton: played game #8 (index 7), missed games #9..#15 -> 7 consecutive missed (> 5 => LONG_TERM_OUT)
+    c_missed_hali, p15_hali = count_consecutive_missed_games(
+        last15_det, {last15_det[7][0]}, last15_det[7][1]
+    )
+    assert c_missed_hali == 7 and p15_hali == 1
+    # Fresh star: played game #14 (index 13), missed only game #15 -> 1 consecutive missed (<= 5 => FRESH_STAR_OUT)
+    c_missed_fresh, p15_fresh = count_consecutive_missed_games(
+        last15_det, {last15_det[13][0]}, last15_det[13][1]
+    )
+    assert c_missed_fresh == 1 and p15_fresh == 1
+
+    # Verify exact -0.28 / +0.28 logit formula on PENDING card without mutating base Model_Prob_UP
+    pending_card = {
+        "game_id": "0022600999",
+        "actual_dir": "PENDING",
+        "predicted_dir": "DOWN",  # Away team LAL selected
+        "model_prob_up_pct": 20.0,  # Base Home(NOP)=20%, Away(LAL)=80% -> z_base = ln(0.2/0.8) = -1.386294
+        "fair_prob_pct": 80.0,
+        "fair_cents": 80,
+        "fair_up_cents": 20,
+        "fair_down_cents": 80,
+    }
+    # Home team (NOP, opponent of LAL) has 1 fresh star out (Zion) -> delta_logit_up = -0.28 => LAL gets +0.28 logit!
+    compute_pending_card_injury_adjusted_fair(
+        pending_card,
+        home_fresh_star_outs=["Zion Williamson"],
+        away_fresh_star_outs=[],
+    )
+    assert pending_card["model_prob_up_pct"] == 20.0  # Untouched base!
+    assert pending_card["fair_cents"] == 80           # Untouched base!
+    assert pending_card["injury_logit_delta_up"] == -0.28
+    assert pending_card["injury_logit_delta_selected"] == 0.28
+    expected_p_up = 1.0 / (1.0 + math.exp(-(math.log(0.20 / 0.80) - 0.28)))
+    expected_lal_cents = int(round((1.0 - expected_p_up) * 100.0))
+    assert pending_card["fair_adj_cents"] == expected_lal_cents == 84
+
+    # Verify LONG_TERM_OUT suppresses false STAR_OUT_ALERT in LiveInjuryMonitor
+    app_lt = create_app(data_dir=tmp_path)
+    mon_lt: LiveInjuryMonitor = app_lt.state.injury_monitor
+    roster_cade_lt = mon_lt._merge_team_roster_status(
+        game_date="2027-01-01",
+        team_tricode="DET",
+        cdn_side=None,
+        lineup_locked=False,
+        pdf_parsed={"by_date_team": {}, "submitted_by_date_team": {("2027-01-01", "DET"): True}},
+        pdf_meta={},
+        espn_injuries_team=[
+            {
+                "player_name": "Cade Cunningham",
+                "player_key": "cade cunningham",
+                "athlete_id": "4432166",
+                "team_tricode": "DET",
+                "position": "PG",
+                "status_code": "OUT",
+                "raw_status": "Out",
+                "reason": "Knee",
+                "reported_at_utc": "2026-12-31T21:00:00Z",  # Newer than sheet sync, yet 15 games missed!
+                "is_two_way_gleague": False,
+                "source": "ESPN_INJURIES_JSON",
+            }
+        ],
+        espn_leaders_team=None,
+        last_sheet_sync_dt=dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone.utc),
+        now_utc=dt.datetime(2026, 12, 31, 22, 0, tzinfo=dt.timezone.utc),
+        team_participation_by_key={
+            "cade cunningham": {
+                "consecutive_missed_games": 15,
+                "played_in_last_15": 0,
+                "last_played_date": "2026-11-22",
+            }
+        },
+    )
+    cade_p = roster_cade_lt["players"][0]
+    assert cade_p["is_long_term_out"] is True
+    assert cade_p["is_fresh_star_out"] is False
+    assert cade_p["absence_type"] == "LONG_TERM_OUT"
+    empty_opp = {"players": [], "official_pdf_submitted": True, "chips": [], "starters": []}
+    gate_det = mon_lt._evaluate_combo_safety_gate(
+        game={
+            "game_id": "0022600501",
+            "home_tricode": "DET",
+            "away_tricode": "ORL",
+            "start_time_utc": "2027-01-02T00:30:00Z",
+        },
+        away_roster=empty_opp,
+        home_roster=roster_cade_lt,
+        selected_team_tricode="DET",
+        action_tier_key="COMBO_CORE",
+        lineup_locked=False,
+        last_sheet_synced_at="2026-12-30T12:00:00Z",
+        now_utc=dt.datetime(2026, 12, 31, 22, 0, tzinfo=dt.timezone.utc),
+    )
+    assert gate_det["gate_status"] == "READY"
+    assert gate_det["selected_team_fresh_star_outs"] == []
+    assert gate_det["selected_team_long_term_star_outs_15g"] == ["Cade Cunningham"]
+
+    # --- 3. T1 (ANCHOR_H ★), T2 (VALUE_PLUS ★), Market Sanity Veto & 2+2 / 3+2 Split Combos ---
+    def _mk_pending_card(
+        gid: str,
+        matchup: str,
+        pred_dir: str,
+        team: str,
+        tier_key: str,
+        at_key: str,
+        base_fair: int,
+        adj_fair: int,
+        kalshi_c: int,
+        *,
+        gate_st: str = "READY",
+        sel_fresh_15g: Optional[List[str]] = None,
+        ast_dir: str = "UP",
+        ast_3of3: bool = False,
+    ) -> Dict[str, Any]:
+        veto = (base_fair - kalshi_c) > 12
+        return {
+            "game_id": gid,
+            "date": "2026-12-31",
+            "matchup": matchup,
+            "start_time_utc": f"2027-01-01T0{gid[-1]}:00:00Z",
+            "actual_dir": "PENDING",
+            "predicted_dir": pred_dir,
+            "predicted_team_tricode": team,
+            "tier_key": tier_key,
+            "tier_short_fa": tier_key,
+            "fair_prob_pct": float(base_fair),
+            "fair_cents": base_fair,
+            "fair_adj_prob_pct": float(adj_fair),
+            "fair_adj_cents": adj_fair,
+            "astro_twins": {"astro_predicted_dir": ast_dir, "is_3of3": ast_3of3, "raw_purity_pct": 62.0},
+            "action_tier": {
+                "action_tier_key": at_key,
+                "recommended_team_tricode": team,
+                "recommended_dir": pred_dir,
+            },
+            "live_injury": {
+                "combo_safety_gate": {
+                    "gate_status": gate_st,
+                    "selected_team_fresh_star_outs_15g": list(sel_fresh_15g or []),
+                }
+            },
+            "kalshi_market": {
+                "available": True,
+                "kalshi_live_cents": kalshi_c,
+                "base_fair_cents": base_fair,
+                "fair_adj_cents": adj_fair,
+                "edge_cents": adj_fair - kalshi_c,
+                "market_sanity_veto": veto,
+                "veto_badge_fa": "⚠️ شکاف بازار" if veto else None,
+            },
+        }
+
+    cards_6 = [
+        # 1. Clean COMBO_CORE (BOS 82c <= 92c) -> CORE ★
+        _mk_pending_card("g1", "BOS @ UTA", "DOWN", "BOS", "TIER_1", "COMBO_CORE", 92, 92, 82, ast_dir="DOWN", ast_3of3=True),
+        # 2. Clean COMBO_CORE (SAS 89c <= 90c) -> CORE ★
+        _mk_pending_card("g2", "SAS @ WAS", "DOWN", "SAS", "TIER_1", "COMBO_CORE", 90, 90, 89, ast_dir="DOWN"),
+        # 3. T1: TIER_H with READY & Kalshi 76c <= Fair_Adj 78c -> promoted to ANCHOR_H ★!
+        _mk_pending_card("g3", "PHI @ MIL", "DOWN", "PHI", "TIER_1", "TIER_H", 78, 78, 76, ast_dir="UP", ast_3of3=True),
+        # 4. T2: Tier 2 (divergent 2/3 astro, formerly TIER_X) with Fair_Adj 69% >= 68%, READY, Kalshi 65c <= 69-4 -> VALUE_PLUS ★!
+        _mk_pending_card("g4", "BKN @ SAC", "DOWN", "BKN", "TIER_2", "TIER_X", 69, 69, 65, ast_dir="UP", ast_3of3=False),
+        # 5. VETOED COMBO_CORE: Market Sanity Veto (Kalshi 56c vs Base Fair 76c -> -20c > 12c) -> excluded from combo!
+        _mk_pending_card("g5", "MIA @ OKC", "UP", "OKC", "TIER_1", "COMBO_CORE", 76, 70, 56, ast_dir="UP", ast_3of3=True),
+        # 6. REJECTED T2: Tier 2 where astro IS 3/3 ★ against predicted_dir -> must NOT enter as VALUE_PLUS ★!
+        _mk_pending_card("g6", "CLE @ CHI", "DOWN", "CLE", "TIER_2", "TIER_X", 70, 70, 62, ast_dir="UP", ast_3of3=True),
+    ]
+
+    baskets_4leg = build_slate_operational_baskets("2026-12-31", cards_6, {"any_active": False})
+    assert baskets_4leg["partition_sum_check"] == 6
+    cb4 = baskets_4leg["combo_basket"]
+    assert cb4["total_count"] == 4
+    assert cb4["anchor_h_count"] == 1
+    assert cb4["value_plus_count"] == 1
+    assert {g["game_id"]: g["combo_leg_role"] for g in (cb4["core_games"] + cb4["plus_games"])} == {
+        "g1": "COMBO_CORE",
+        "g2": "COMBO_CORE",
+        "g3": "ANCHOR_H",
+        "g4": "VALUE_PLUS",
+    }
+    # 4 approved legs -> must generate balanced 2+2 split combos!
+    assert cb4["split_combos"] is not None
+    assert cb4["split_combos"]["mode"] == "2+2"
+    assert [c["leg_count"] for c in cb4["split_combos"]["combos"]] == [2, 2]
+
+    # Add a 5th approved leg -> must generate balanced 3+2 split combos!
+    cards_7 = cards_6 + [
+        _mk_pending_card("g7", "DEN @ POR", "DOWN", "DEN", "TIER_2", "COMBO_PLUS", 72, 72, 66, ast_dir="DOWN", ast_3of3=False)
+    ]
+    baskets_5leg = build_slate_operational_baskets("2026-12-31", cards_7, {"any_active": False})
+    assert baskets_5leg["partition_sum_check"] == 7
+    cb5 = baskets_5leg["combo_basket"]
+    assert cb5["total_count"] == 5
+    assert cb5["split_combos"] is not None
+    assert cb5["split_combos"]["mode"] == "3+2"
+    assert [c["leg_count"] for c in cb5["split_combos"]["combos"]] == [3, 2]
+    assert build_balanced_split_combos(cb5["core_games"][:2]) is None
