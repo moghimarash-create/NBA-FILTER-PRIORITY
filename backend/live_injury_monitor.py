@@ -761,11 +761,17 @@ def _default_participation_http_fetcher(
     headers: Mapping[str, str],
     timeout_sec: float = HTTP_TIMEOUT_SEC,
 ) -> RawHttpResponse:
-    """Fast 5-second HTTP GET preferring `httpx` (reliable concurrent DNS) with `curl_cffi` fallback."""
+    """Fast 5-second HTTP GET using `httpx` first with automatic `curl_cffi` Chrome TLS fallback on 403 or error."""
+    err_primary: Optional[str] = None
+    st_primary: int = 0
+    raw_primary: bytes = b""
     try:
         with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
             resp = client.get(url, headers=dict(headers))
-            return int(resp.status_code), bytes(resp.content), None
+            st_primary = int(resp.status_code)
+            raw_primary = bytes(resp.content)
+            if st_primary != 403:
+                return st_primary, raw_primary, None
     except Exception as httpx_exc:
         err_primary = f"{type(httpx_exc).__name__}: {httpx_exc}"
 
@@ -775,8 +781,48 @@ def _default_participation_http_fetcher(
         with creq.Session(impersonate="chrome") as sess:
             resp = sess.get(url, headers=dict(headers), timeout=timeout_sec)
             return int(resp.status_code), bytes(resp.content), None
-    except Exception:
-        return 0, b"", err_primary
+    except Exception as cffi_exc:
+        if st_primary:
+            return st_primary, raw_primary, None
+        return 0, b"", err_primary or f"{type(cffi_exc).__name__}: {cffi_exc}"
+
+
+def parse_cdn_boxscore_played_players(payload: Mapping[str, Any]) -> Optional[Dict[str, List[str]]]:
+    """
+    Extract `{team_tricode: [played_player_keys]}` from an Official NBA completed boxscore
+    (`cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json`).
+    Counts a player as having played iff `played == "1"` or (`status == "ACTIVE"` with non-zero minutes).
+    """
+    game = payload.get("game") or {}
+    if not isinstance(game, Mapping):
+        return None
+    out: Dict[str, List[str]] = {}
+    for side_k in ("awayTeam", "homeTeam"):
+        tm = game.get(side_k) or {}
+        tri = str(tm.get("teamTricode") or "").strip().upper()
+        raw_players = tm.get("players") or []
+        if not tri or not raw_players:
+            continue
+        played_keys: List[str] = []
+        for p in raw_players:
+            if not isinstance(p, Mapping):
+                continue
+            nm = str(p.get("name") or f"{p.get('firstName', '')} {p.get('familyName', '')}").strip()
+            pk = normalize_player_key(nm)
+            if not pk:
+                continue
+            played_flag = p.get("played")
+            if played_flag is not None and str(played_flag).strip() != "":
+                did_play = str(played_flag).strip() in ("1", "True", "true")
+            else:
+                st = str(p.get("status") or "").strip().upper()
+                mins = str((p.get("statistics") or {}).get("minutes") or "").strip()
+                not_play = str(p.get("notPlayingReason") or "").strip()
+                did_play = (st == "ACTIVE") and (not not_play) and mins not in ("", "PT00M00.00S", "0:00", "0")
+            if did_play:
+                played_keys.append(pk)
+        out[tri] = played_keys
+    return out if len(out) == 2 else None
 
 
 def parse_espn_team_recent15_completed(payload: Mapping[str, Any]) -> List[Tuple[str, str]]:
@@ -974,7 +1020,12 @@ class LiveInjuryMonitor:
         self._memory_snapshot: Optional[Dict[str, Any]] = None
         self._last_refresh_monotonic: float = 0.0
         self._pdf_cache: Optional[Tuple[float, Dict[str, Any]]] = None
-        self._participation_cache: Dict[str, Any] = {"teams": {}, "rosters": {}, "athletes": {}}
+        self._participation_cache: Dict[str, Any] = {
+            "cdn_boxscores": {},
+            "teams": {},
+            "rosters": {},
+            "athletes": {},
+        }
 
         self._bg_task: Optional[asyncio.Task[None]] = None
         self._stop_event: Optional[asyncio.Event] = None
@@ -992,6 +1043,7 @@ class LiveInjuryMonitor:
                 loaded_p = json.loads(self.participation_cache_file.read_text(encoding="utf-8"))
                 if isinstance(loaded_p, dict):
                     self._participation_cache = {
+                        "cdn_boxscores": dict(loaded_p.get("cdn_boxscores") or {}),
                         "teams": dict(loaded_p.get("teams") or {}),
                         "rosters": dict(loaded_p.get("rosters") or {}),
                         "athletes": dict(loaded_p.get("athletes") or {}),
@@ -1003,7 +1055,12 @@ class LiveInjuryMonitor:
         with self._lock:
             self._custom_participation_fetcher_injected = fetcher is not None
             self.participation_http_fetcher = fetcher or _default_participation_http_fetcher
-            self._participation_cache = {"teams": {}, "rosters": {}, "athletes": {}}
+            self._participation_cache = {
+                "cdn_boxscores": {},
+                "teams": {},
+                "rosters": {},
+                "athletes": {},
+            }
 
     def _now_utc(self) -> datetime.datetime:
         dt_val = self._now_fn()
@@ -1378,12 +1435,138 @@ class LiveInjuryMonitor:
             return {}
 
         now_ts = now_utc.timestamp()
+        cdn_bs_cache: Dict[str, Any] = self._participation_cache.setdefault("cdn_boxscores", {})
         teams_cache: Dict[str, Any] = self._participation_cache.setdefault("teams", {})
         rosters_cache: Dict[str, Any] = self._participation_cache.setdefault("rosters", {})
         athletes_cache: Dict[str, Any] = self._participation_cache.setdefault("athletes", {})
         cache_dirty = False
+        resolved: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
-        teams_needed = sorted({tri for (tri, _) in candidates.keys() if tri in ESPN_TRICODE_TO_SLUG})
+        # --- Primary Path: Official `cdn.nba.com` Completed Boxscores for Team's Last 15 Settled Games from Parquet ---
+        teams_needed_all = sorted({tri for (tri, _) in candidates.keys()})
+        parquet_last15_by_team: Dict[str, List[Tuple[str, str]]] = {}
+        _, ref_pq = self._find_reference_parquet()
+        if ref_pq is not None and ref_pq.exists():
+            try:
+                sch_names = set(pq.read_schema(ref_pq).names)
+                req_c = ["game_id", "norm_date", "s93", "away_tricode", "home_tricode"]
+                if all(c in sch_names for c in req_c):
+                    tbl = pq.read_table(ref_pq, columns=req_c)
+                    gids_col = tbl["game_id"].to_pylist()
+                    dates_col = tbl["norm_date"].to_pylist()
+                    s93_col = tbl["s93"].to_pylist()
+                    away_col = tbl["away_tricode"].to_pylist()
+                    home_col = tbl["home_tricode"].to_pylist()
+                    needed_set = set(teams_needed_all)
+                    per_t: Dict[str, List[Tuple[str, str]]] = {t: [] for t in teams_needed_all}
+                    for i in range(tbl.num_rows):
+                        act = str(s93_col[i] or "").strip().upper()
+                        if act not in ("UP", "DOWN"):
+                            continue
+                        gid_v = str(gids_col[i] or "").strip()
+                        nd_v = str(dates_col[i] or "").strip()
+                        if len(gid_v) != 10 or not gid_v.isdigit() or len(nd_v) != 10:
+                            continue
+                        a_t = str(away_col[i] or "").strip().upper()
+                        h_t = str(home_col[i] or "").strip().upper()
+                        if a_t in needed_set:
+                            per_t[a_t].append((gid_v, nd_v))
+                        if h_t in needed_set:
+                            per_t[h_t].append((gid_v, nd_v))
+                    for t_code, g_list in per_t.items():
+                        if g_list:
+                            g_list.sort(key=lambda pair: (pair[1], pair[0]))
+                            parquet_last15_by_team[t_code] = g_list[-15:]
+            except Exception:
+                parquet_last15_by_team = {}
+
+        if parquet_last15_by_team:
+            gids_to_date: Dict[str, str] = {}
+            for g_list in parquet_last15_by_team.values():
+                for gid_v, nd_v in g_list:
+                    if gid_v not in cdn_bs_cache:
+                        gids_to_date[gid_v] = nd_v
+
+            if gids_to_date:
+                def _fetch_settled_cdn_bs(item: Tuple[str, str]) -> Tuple[str, str, Optional[Dict[str, List[str]]]]:
+                    g_id, g_dt_iso = item
+                    url = CDN_BOXSCORE_URL_TMPL.format(game_id=g_id)
+                    st, raw, _ = self.participation_http_fetcher(url, NBA_CDN_HEADERS, HTTP_TIMEOUT_SEC)
+                    if st == 200 and raw:
+                        try:
+                            return g_id, g_dt_iso, parse_cdn_boxscore_played_players(json.loads(raw.decode("utf-8")))
+                        except Exception:
+                            return g_id, g_dt_iso, None
+                    return g_id, g_dt_iso, None
+
+                items_bs = list(gids_to_date.items())
+                # Probe 1 boxscore first so environments where cdn.nba.com is 403-blocked fail fast in 1 request
+                first_gid, first_dt, first_parsed = _fetch_settled_cdn_bs(items_bs[0])
+                if first_parsed is not None:
+                    cdn_bs_cache[first_gid] = {"date": first_dt, "teams": first_parsed}
+                    cache_dirty = True
+                    rest_items = items_bs[1:]
+                    if rest_items:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(rest_items))) as pool:
+                            for g_id, g_dt_iso, parsed_teams in pool.map(_fetch_settled_cdn_bs, rest_items):
+                                if parsed_teams is not None:
+                                    cdn_bs_cache[g_id] = {"date": g_dt_iso, "teams": parsed_teams}
+                                    cache_dirty = True
+
+            # Build last played date across ANY cached boxscore (protects mid-season traded stars)
+            any_team_last_played: Dict[str, str] = {}
+            for bs_entry in cdn_bs_cache.values():
+                if not isinstance(bs_entry, Mapping):
+                    continue
+                b_dt = str(bs_entry.get("date") or "")
+                t_map = bs_entry.get("teams") or {}
+                if len(b_dt) == 10 and isinstance(t_map, Mapping):
+                    for p_list in t_map.values():
+                        for pk_item in p_list or []:
+                            prev = any_team_last_played.get(pk_item)
+                            if prev is None or b_dt > prev:
+                                any_team_last_played[pk_item] = b_dt
+
+            for (tri, pk), aid in candidates.items():
+                t_glist = parquet_last15_by_team.get(tri) or []
+                avail_games = [
+                    (gid_v, nd_v)
+                    for (gid_v, nd_v) in t_glist
+                    if isinstance(cdn_bs_cache.get(gid_v), Mapping)
+                    and tri in ((cdn_bs_cache[gid_v].get("teams") or {}))
+                ]
+                if len(avail_games) >= 6:
+                    played_gids = {
+                        gid_v
+                        for (gid_v, _nd) in avail_games
+                        if pk in set(((cdn_bs_cache[gid_v].get("teams") or {}).get(tri) or []))
+                    }
+                    last_dt_any = any_team_last_played.get(pk)
+                    consec_missed, played_15 = count_consecutive_missed_games(
+                        avail_games, played_gids, last_dt_any
+                    )
+                    resolved[(tri, pk)] = {
+                        "athlete_id": aid,
+                        "consecutive_missed_games": consec_missed,
+                        "played_in_last_15": played_15,
+                        "team_recent_games_checked": len(avail_games),
+                        "last_played_date": last_dt_any,
+                        "source": "NBA_CDN_RECENT15_BOXSCORES",
+                    }
+
+        # --- Secondary Fallback Path: ESPN `teams/{slug}/schedule` + `athletes/{id}/gamelog` ---
+        unresolved_candidates: Dict[Tuple[str, str], Optional[str]] = {
+            k: v for k, v in candidates.items() if k not in resolved
+        }
+        if not unresolved_candidates:
+            if cache_dirty:
+                try:
+                    _atomic_write_json(self.participation_cache_file, self._participation_cache)
+                except Exception:
+                    pass
+            return resolved
+
+        teams_needed = sorted({tri for (tri, _) in unresolved_candidates.keys() if tri in ESPN_TRICODE_TO_SLUG})
         teams_to_fetch = [
             tri
             for tri in teams_needed
@@ -1419,7 +1602,7 @@ class LiveInjuryMonitor:
         teams_missing_aid = sorted(
             {
                 tri
-                for (tri, _pk), aid in candidates.items()
+                for (tri, _pk), aid in unresolved_candidates.items()
                 if not aid and tri in ESPN_TRICODE_TO_SLUG
             }
         )
@@ -1450,15 +1633,15 @@ class LiveInjuryMonitor:
                         rosters_cache[tri_code] = {"ts": now_ts, "ids": id_map}
                         cache_dirty = True
 
-        for (tri, pk), aid in list(candidates.items()):
+        for (tri, pk), aid in list(unresolved_candidates.items()):
             if not aid:
                 r_ids = (rosters_cache.get(tri) or {}).get("ids") or {}
                 if pk in r_ids:
-                    candidates[(tri, pk)] = str(r_ids[pk])
+                    unresolved_candidates[(tri, pk)] = str(r_ids[pk])
 
         # Determine which athlete gamelogs need fetching
         aids_to_fetch: Dict[str, str] = {}  # aid -> latest_team_eid
-        for (tri, pk), aid in candidates.items():
+        for (tri, pk), aid in unresolved_candidates.items():
             if not aid:
                 continue
             t_last15 = (teams_cache.get(tri) or {}).get("last15") or []
@@ -1504,8 +1687,7 @@ class LiveInjuryMonitor:
             except Exception:
                 pass
 
-        resolved: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for (tri, pk), aid in candidates.items():
+        for (tri, pk), aid in unresolved_candidates.items():
             if not aid:
                 continue
             raw_last15 = (teams_cache.get(tri) or {}).get("last15") or []
@@ -1522,6 +1704,7 @@ class LiveInjuryMonitor:
                 "played_in_last_15": played_15,
                 "team_recent_games_checked": len(last15_tuples),
                 "last_played_date": last_dt,
+                "source": "ESPN_GAMELOG_FALLBACK",
             }
         return resolved
 
@@ -2610,6 +2793,20 @@ class LiveInjuryMonitor:
                     ordered_basket_cards,
                     payload.get("tier_u_train_guard") or {},
                 )
+                role_by_gid = {
+                    str(bc.get("game_id") or ""): (
+                        bc.get("combo_leg_role"),
+                        bc.get("combo_hold_reason_fa"),
+                    )
+                    for bc in ordered_basket_cards
+                    if bc.get("game_id")
+                }
+                for list_key in ("pending_games", "tonight_games", "games"):
+                    for row_c in payload.get(list_key) or []:
+                        if isinstance(row_c, dict):
+                            r_gid = str(row_c.get("game_id") or "")
+                            if r_gid in role_by_gid:
+                                row_c["combo_leg_role"], row_c["combo_hold_reason_fa"] = role_by_gid[r_gid]
 
         if kalshi_snap is not None:
             payload["kalshi_live_feed"] = {
